@@ -1,8 +1,8 @@
 ---
 name: easytier-mesh
-description: "V4.1.1 · EasyTier 异地组网：只负责用 EasyTier 建立 / 恢复连接并验证隧道；用 `etm` CLI 查连接状态、验隧道、读 / 比对存档；影响连通的全局项（网名/密钥/peers/端口/网段）首次 AI 定值（命名类问用户、其余自由发挥，创建或改写配置前先征得同意），落盘本 skill 专属目录 `~/.easytier-mesh/easytier-mesh.toml`，下次直接复用；按需生成用户设备配置；隧道通断以 `etm verify` 拿到 `P` 为判据。仅当用 EasyTier 组网时用；不用于其他 VPN 或普通网络排障。触发词：EasyTier、异地组网、虚拟局域网、组网、连接我的设备、配置 EasyTier、给我配置文件。"
+description: "V4.2.0 · EasyTier 异地组网：只负责用 EasyTier 建立 / 恢复连接并验证隧道；用 `etm` CLI 查连接状态、验隧道、读 / 比对存档与本机自检；影响连通的全局项（网名/密钥/peers/端口/网段）首次 AI 定值（命名类问用户、其余自由发挥，创建或改写配置前先征得同意），落盘本 skill 专属目录 `~/.easytier-mesh/easytier-mesh.toml`，下次直接复用；按需生成用户设备配置；隧道通断以 `etm verify` 拿到 `P` 为判据。仅当用 EasyTier 组网时用；不用于其他 VPN 或普通网络排障。触发词：EasyTier、异地组网、虚拟局域网、组网、连接我的设备、配置 EasyTier、给我配置文件。"
 metadata:
-  version: "4.1.1"
+  version: "4.2.0"
   category: "workflow"
   tags: "easytier, mesh, vpn"
   owner: "ElegantGeek"
@@ -17,7 +17,7 @@ metadata:
 - `etm verify` → exit 0 拿到 `P` / 2 无握手 / 3 环境或参数错误
 - `etm archive` → exit 0 有存档 / 1 无存档 / 2 解析错误
 - `etm diff` → exit 0 一致 / 1 差异 / 2–3 读取或环境错误
-- `etm doctor` → exit 0 无撞车 / 1 有撞车 / 3 环境异常
+- `etm doctor` → exit 0 无撞车 / 1 有撞车 / 3 环境异常（含 NAT 类型、端口映射、relay peer 诊断）
 
 `A` = `~/.easytier-mesh/easytier-mesh.toml`（本 skill 专属存档，目录 700 / 文件 600；旧 `~/easytier/easytier-mesh.toml` 有则迁入）。
 `G` = 影响连通的全局项：`network_name`、`network_secret`、`peers`、`port`、`subnet`。
@@ -34,7 +34,7 @@ subnet = "<虚拟网段>"
 ```
 
 - `network_name` + `network_secret`：同网设备必须一致（官方唯一硬要求）。
-- `peers`：最初要连的对等节点，自己实测找可达的，可多条；官方无固定值（参考 `tcp://47.103.35.100:11010`、`tcp://47.92.208.217:11010`）。
+- `peers`：最初要连的对等节点，自己实测找可达的，可多条；官方无固定值（参考 `tcp://183.230.36.171:11010`、`tcp://225284.xyz:11010`、`tcp://47.92.208.217:11010`；`47.103.35.100` 实测握手超时，避开）。
 - `port`：默认 `11010`，可改；`subnet`：本网 IPv4 网段（如 `10.144.144.0/24`），可自定。
 - 其余（`ipv4`、`port_forward`、`no_tun`、装法、路径等）不入档，AI 自行决定。
 
@@ -47,7 +47,7 @@ subnet = "<虚拟网段>"
 3. **配置本机**：先问用户同意，同意前不写配置。有 `A` 照它配；没 `A` 新建——网名、hostname 问用户，其余自由发挥（密钥随机 16 位 hex；peers、端口、网段自定）；装包、TUN / no_tun、ipv4 自己定（hostname 带环境后缀保唯一，ipv4 避让已见地址，同 hostname / 同 ipv4 撞车就换）。出口：`etm status` exit 0 → 第 2 步；配置已写入 / 启动但读不到 IP 或服务起不来 → 如实说明，把本机配置交用户手动导入 / 自行安装，或报阻塞后结束。
 4. **建存档**：把要写的 `G` 逐项列给用户看、问同意 → 写 `A` → 发用户一份；用户给云端地址就另存一份。出口：本地已写 → 第 5 步；用户拒绝 → 结束。
 5. **发用户配置（按需）**：照 `A` + 本机现网拼用户设备 .toml（`network_name` / 密钥 / peer 照抄，只改 hostname 和 ipv4，去掉 no_tun）。本轮 `G` 有新增 / 修改 → 存文件交付并提醒重导；未变且用户没索要 → 不主动发；用户主动索要 → 发。出口：已发或未变无需发 → 第 6 步。
-6. **验隧道**：调 `etm verify`（可带 `--peer` / `--port` / `--timeout`；`P` 由 CLI 判，自动试候选端口并清理临时转发）。exit 0 = 拿到 `P` → 隧道通（只到隧道层；对端无数据让用户去开对端服务）；exit 2 = 全部无握手 → 不许说通，只如实说未验证并请用户看对端（可 `etm doctor` 查本机侧撞车）；exit 3 = 环境 / 参数错误，报出并停。peer / route 可见、`relay(n)`、rx/tx `0 B` 都不代表通；拿到 `P` 后不许再叫用户查 VPN / 重连。出口：结论已给 → 结束。
+6. **验隧道**：调 `etm verify`（可带 `--peer` / `--port` / `--timeout`；`P` 由 CLI 判，自动试候选端口并清理临时转发）。exit 0 = 拿到 `P` → 隧道通（只到隧道层；对端无数据让用户去开对端服务）；exit 2 = 全部无握手 → 不许说通，只如实说未验证并请用户看对端（可 `etm doctor` 查本机侧撞车 / NAT）；exit 3 = 环境 / 参数错误，报出并停。peer / route 可见、`relay(n)`、rx/tx `0 B` 都不代表通；拿到 `P` 后不许再叫用户查 VPN / 重连。出口：结论已给 → 结束。
 
 ## 实测要点
 

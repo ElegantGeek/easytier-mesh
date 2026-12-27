@@ -676,6 +676,57 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return 130
 
 
+def tail_text(path: Path, max_bytes: int = 2_000_000) -> str:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def diagnose_nat(peers: list[dict]) -> dict:
+    log_file = find_log_file()
+    text = tail_text(log_file) if log_file else ""
+    my_types = re.findall(r"my_nat_type=([^\s]+)", text)
+    nat_type = my_types[-1] if my_types else ""
+    if not nat_type:
+        for p in peers:
+            if str(p.get("cost", "")).lower() == "local":
+                val = p.get("nat_type")
+                if val and val != "Unknown":
+                    nat_type = str(val)
+                    break
+    port_mapping = "unknown"
+    last_fail = max(text.rfind("failed to establish udp port mapping"), text.rfind("udp public addr resolved without port mapping"))
+    if last_fail >= 0:
+        port_mapping = "unavailable"
+    elif "port mapping success" in text.lower() or "mapped addr" in text:
+        port_mapping = "available"
+    if "HardSymmetric" in nat_type and port_mapping == "unavailable":
+        p2p_hint = "hard_symmetric_no_port_mapping"
+    elif "HardSymmetric" in nat_type:
+        p2p_hint = "hard_symmetric"
+    elif nat_type and port_mapping == "unavailable":
+        p2p_hint = "no_port_mapping"
+    else:
+        p2p_hint = "unknown"
+    relay = []
+    for p in peers:
+        cost = str(p.get("cost", ""))
+        if cost.lower().startswith("relay"):
+            relay.append({
+                "hostname": p.get("hostname") or "",
+                "ipv4": strip_cidr(str(p.get("ipv4") or "")),
+                "cost": cost,
+                "rx_bytes": p.get("rx_bytes"),
+                "tx_bytes": p.get("tx_bytes"),
+            })
+    return {"nat_type": nat_type or "unknown", "port_mapping": port_mapping, "p2p_hint": p2p_hint, "relay_peers": relay}
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     try:
         connected, node_data, _ = query_node()
@@ -700,7 +751,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if len(items) > 1:
             collisions.append({"kind": "ipv4", "value": ip, "peers": [{"ipv4": x.get("ipv4"), "hostname": x.get("hostname"), "cost": x.get("cost")} for x in items]})
     nics = [name for _, name in socket.if_nameindex() if name.startswith(("tun", "utun", "wg"))]
-    payload = {"connected": connected, "collisions": collisions, "virtual_nics": nics}
+    nat = diagnose_nat(peers)
+    payload = {"connected": connected, "collisions": collisions, "virtual_nics": nics, **nat}
     if args.json:
         emit(payload, True)
     else:
@@ -710,8 +762,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print("collisions=none")
         print(f"virtual_nics={','.join(nics) if nics else 'none'}")
+        print(f"nat_type={payload['nat_type']}")
+        print(f"port_mapping={payload['port_mapping']}")
+        print(f"p2p_hint={payload['p2p_hint']}")
+        if payload["relay_peers"]:
+            for rp in payload["relay_peers"]:
+                print(f"relay_peer={rp['hostname']}:{rp['ipv4']}:{rp['cost']}:rx={rp['rx_bytes']}:tx={rp['tx_bytes']}")
+        else:
+            print("relay_peers=none")
     return 1 if collisions else 0
-
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="etm", description="Thin read-mostly CLI for the easytier-mesh skill")
