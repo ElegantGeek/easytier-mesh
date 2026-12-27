@@ -1,8 +1,8 @@
 ---
 name: easytier-mesh
-description: "V4.1.0 · EasyTier 异地组网：只负责用 EasyTier 建立 / 恢复连接并验证隧道；用 `etm` CLI 查连接状态、验隧道、读 / 比对存档；影响连通的全局项（网名/密钥/peers/端口/网段）首次 AI 定值（命名类问用户、其余自由发挥，创建或改写配置前先征得同意），落盘本 skill 专属目录 `~/.easytier-mesh/easytier-mesh.toml`，下次直接复用；按需生成用户设备配置；隧道通断以 `etm verify` 拿到 `P` 为判据。仅当用 EasyTier 组网时用；不用于其他 VPN 或普通网络排障。触发词：EasyTier、异地组网、虚拟局域网、组网、连接我的设备、配置 EasyTier、给我配置文件。"
+description: "V4.1.1 · EasyTier 异地组网：只负责用 EasyTier 建立 / 恢复连接并验证隧道；用 `etm` CLI 查连接状态、验隧道、读 / 比对存档；影响连通的全局项（网名/密钥/peers/端口/网段）首次 AI 定值（命名类问用户、其余自由发挥，创建或改写配置前先征得同意），落盘本 skill 专属目录 `~/.easytier-mesh/easytier-mesh.toml`，下次直接复用；按需生成用户设备配置；隧道通断以 `etm verify` 拿到 `P` 为判据。仅当用 EasyTier 组网时用；不用于其他 VPN 或普通网络排障。触发词：EasyTier、异地组网、虚拟局域网、组网、连接我的设备、配置 EasyTier、给我配置文件。"
 metadata:
-  version: "4.1.0"
+  version: "4.1.1"
   category: "workflow"
   tags: "easytier, mesh, vpn"
   owner: "ElegantGeek"
@@ -12,7 +12,12 @@ metadata:
 
 只做一件事：用 EasyTier 建立 / 恢复连接并验证隧道。
 
-工具：`etm`（Python 3 单文件 CLI，安装到 PATH；实现见仓库 `cli/etm` 与 README）。`etm status` 查连接，`etm verify` 验隧道，`etm archive` / `etm diff` 读 / 比对存档，`etm doctor` 本机自查。
+工具：`etm`（`~/.local/bin/etm`，源 `cli/etm`，Python 3 单文件 / 仅 stdlib，子命令均支持 `--json`）：
+- `etm status` → exit 0 已连接 / 1 未连接 / 2 环境异常
+- `etm verify` → exit 0 拿到 `P` / 2 无握手 / 3 环境或参数错误
+- `etm archive` → exit 0 有存档 / 1 无存档 / 2 解析错误
+- `etm diff` → exit 0 一致 / 1 差异 / 2–3 读取或环境错误
+- `etm doctor` → exit 0 无撞车 / 1 有撞车 / 3 环境异常
 
 `A` = `~/.easytier-mesh/easytier-mesh.toml`（本 skill 专属存档，目录 700 / 文件 600；旧 `~/easytier/easytier-mesh.toml` 有则迁入）。
 `G` = 影响连通的全局项：`network_name`、`network_secret`、`peers`、`port`、`subnet`。
