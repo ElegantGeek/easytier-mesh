@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""etm — thin read-mostly CLI for the easytier-mesh skill (stdlib only)."""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+from urllib.parse import urlsplit
+
+MARKER = "port-forward data-plane connected"
+ARCHIVE_PATH = Path(os.environ.get("ETM_ARCHIVE_PATH", "~/.easytier-mesh/easytier-mesh.toml")).expanduser()
+GLOBAL_FIELDS = ("network_name", "network_secret", "peers", "port", "subnet")
+DEFAULT_PORTS = [5555, 8787, 22, 80, 443]
+
+
+class EtmError(Exception):
+    def __init__(self, message: str, code: int = 3, extra: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.extra = extra or {}
+
+
+def emit(payload: dict, as_json: bool, text: str | None = None) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    elif text is not None:
+        print(text)
+
+
+def find_easytier_cli() -> str:
+    candidates = [os.environ.get("ETM_EASYTIER_CLI"), shutil.which("easytier-cli")]
+    home = Path.home()
+    candidates += [
+        str(home / "easytier/easytier-linux-x86_64/easytier-cli"),
+        str(home / "easytier/bin/easytier-cli"),
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise EtmError("easytier-cli not found; set ETM_EASYTIER_CLI or add it to PATH", 3)
+
+
+def run_easytier(args: list[str], timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+    cli = find_easytier_cli()
+    cmd = [cli]
+    rpc = os.environ.get("ETM_RPC_PORTAL") or os.environ.get("ETM_EASYTIER_RPC_PORTAL")
+    if rpc:
+        cmd += ["-p", rpc]
+    cmd += ["-o", "json"] + args
+    try:
+        return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EtmError(f"failed to run easytier-cli: {exc}", 2) from exc
+
+
+def looks_disconnected(text: str) -> bool:
+    lowered = text.lower()
+    needles = (
+        "failed to connect to server",
+        "connection refused",
+        "failed to get manage client",
+        "os error 111",
+        "no such file or directory",
+        "connection reset",
+    )
+    return any(n in lowered for n in needles)
+
+
+def parse_json_output(text: str):
+    text = text.strip()
+    if not text:
+        return None
+    return json.loads(text)
+
+
+def query_node() -> tuple[bool, dict, str]:
+    """Return (connected, node_dict, raw_error)."""
+    try:
+        proc = run_easytier(["node"])
+    except EtmError as exc:
+        if exc.code == 3:
+            raise
+        return False, {}, str(exc)
+    if proc.returncode != 0:
+        raw = (proc.stderr or proc.stdout or "").strip()
+        if looks_disconnected(raw):
+            return False, {}, raw
+        raise EtmError(f"easytier-cli node failed: {raw.splitlines()[0] if raw else 'unknown error'}", 2)
+    raw = proc.stdout.strip()
+    try:
+        data = parse_json_output(raw)
+    except json.JSONDecodeError:
+        data = None
+    if isinstance(data, dict):
+        ipv4_addr = str(data.get("ipv4_addr") or data.get("ipv4") or "").strip()
+        if ipv4_addr:
+            return True, data, ""
+        return False, data, ""
+    # Fallback for table output if a build ignores -o json.
+    m = re.search(r"\|\s*Virtual IP\s*\|\s*([0-9a-fA-F:.]+)(?:/\d+)?\s*\|", raw)
+    if m:
+        return True, {"ipv4_addr": m.group(1), "hostname": ""}, ""
+    if "disconnected" in raw.lower() or raw == "":
+        return False, {}, ""
+    raise EtmError("cannot parse easytier-cli node output", 2)
+
+
+def strip_cidr(addr: str) -> str:
+    return addr.split("/", 1)[0] if addr else ""
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    try:
+        connected, data, raw = query_node()
+    except EtmError as exc:
+        emit({"status": "error", "error": str(exc)}, args.json, f"error={exc}")
+        return exc.code
+    if connected:
+        ipv4_addr = str(data.get("ipv4_addr") or data.get("ipv4") or "")
+        ipv4 = strip_cidr(ipv4_addr)
+        hostname = str(data.get("hostname") or "")
+        payload = {"status": "connected", "ipv4": ipv4, "ipv4_addr": ipv4_addr, "hostname": hostname}
+        emit(payload, args.json, f"connected ipv4={ipv4} hostname={hostname}")
+        return 0
+    reason = "not_connected" if raw else "no_ipv4"
+    emit({"status": "disconnected", "reason": reason}, args.json, "disconnected")
+    return 1
+
+
+def load_archive() -> tuple[dict | None, dict]:
+    path = ARCHIVE_PATH
+    if not path.exists() or not path.is_file():
+        return None, {"exists": False, "path": str(path)}
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise EtmError(f"archive parse failed: {exc}", 2) from exc
+    file_mode = os.stat(path).st_mode & 0o777
+    dir_mode = os.stat(path.parent).st_mode & 0o777
+    meta = {
+        "exists": True,
+        "path": str(path),
+        "file_mode": f"{file_mode:o}",
+        "dir_mode": f"{dir_mode:o}",
+        "permissions_ok": file_mode == 0o600 and dir_mode == 0o700,
+    }
+    return data, meta
+
+
+def pick_archive_fields(data: dict) -> dict:
+    peers = data.get("peers")
+    if isinstance(peers, str):
+        peers = [peers]
+    return {
+        "network_name": data.get("network_name"),
+        "network_secret": data.get("network_secret"),
+        "peers": list(peers) if isinstance(peers, list) else [],
+        "port": data.get("port", 11010),
+        "subnet": data.get("subnet"),
+    }
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    try:
+        data, meta = load_archive()
+    except EtmError as exc:
+        emit({"exists": False, "path": str(ARCHIVE_PATH), "error": str(exc)}, args.json, f"error={exc}")
+        return exc.code
+    if data is None:
+        emit({"exists": False, "path": str(ARCHIVE_PATH)}, args.json, f"archive=missing path={ARCHIVE_PATH}")
+        return 1
+    fields = pick_archive_fields(data)
+    payload = {**meta, **fields}
+    if args.json:
+        emit(payload, True)
+    else:
+        print(f"archive=present path={meta['path']}")
+        print(f"dir_mode={meta['dir_mode']} file_mode={meta['file_mode']} permissions_ok={str(meta['permissions_ok']).lower()}")
+        for key in GLOBAL_FIELDS:
+            value = fields[key]
+            if isinstance(value, list):
+                print(f"{key}={json.dumps(value, ensure_ascii=False)}")
+            else:
+                print(f"{key}={value}")
+    return 0
+
+
+def _json_string_value(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        # Some builds wrap TOML in {"config": "..."}
+        if isinstance(value.get("config"), str):
+            return value["config"]
+        return json.dumps(value, ensure_ascii=False)
+    raise EtmError("unexpected node config JSON shape", 2)
+
+
+def get_live_config() -> tuple[dict, dict]:
+    connected, node_data, raw = query_node()
+    if not connected:
+        raise EtmError("easytier node is not connected; live config unavailable", 3)
+    cfg = None
+    if isinstance(node_data.get("config"), str):
+        try:
+            cfg = tomllib.loads(node_data["config"])
+        except Exception:
+            cfg = None
+    if cfg is None:
+        proc = run_easytier(["node", "config"])
+        if proc.returncode != 0:
+            raise EtmError("easytier-cli node config failed", 3)
+        try:
+            value = parse_json_output(proc.stdout)
+            text_value = _json_string_value(value)
+            cfg = tomllib.loads(text_value)
+        except EtmError:
+            raise
+        except Exception as exc:
+            raise EtmError(f"cannot parse live config: {exc}", 2) from exc
+    return cfg, node_data
+
+
+def derive_live_port(cfg: dict) -> tuple[int | None, list[int]]:
+    if "port" in cfg and isinstance(cfg["port"], int):
+        return cfg["port"], [cfg["port"]]
+    listeners = cfg.get("listeners") or []
+    ports: list[int] = []
+    for item in listeners:
+        if not isinstance(item, str):
+            continue
+        try:
+            parsed = urlsplit(item)
+            if parsed.port and parsed.port not in ports:
+                ports.append(parsed.port)
+        except ValueError:
+            continue
+    if not ports:
+        # easytier default listener port
+        return 11010, [11010]
+    return ports[0], ports
+
+
+def derive_live_subnet(cfg: dict, node_data: dict) -> str | None:
+    if isinstance(cfg.get("subnet"), str) and cfg["subnet"]:
+        return cfg["subnet"]
+    candidates = []
+    for raw in (node_data.get("ipv4_addr"), cfg.get("ipv4")):
+        if isinstance(raw, str) and raw:
+            candidates.append(raw)
+    for raw in candidates:
+        if "/" in raw:
+            try:
+                iface = ipaddress.ip_interface(raw)
+                return str(iface.network)
+            except ValueError:
+                continue
+    for raw in candidates:
+        try:
+            return str(ipaddress.ip_interface(raw + "/24").network)
+        except ValueError:
+            continue
+    return None
+
+
+def live_global_fields() -> tuple[dict, dict]:
+    cfg, node_data = get_live_config()
+    ni = cfg.get("network_identity") if isinstance(cfg.get("network_identity"), dict) else {}
+    peers = []
+    raw_peers = cfg.get("peer") or cfg.get("peers") or []
+    if isinstance(raw_peers, dict):
+        raw_peers = [raw_peers]
+    for entry in raw_peers:
+        if isinstance(entry, dict):
+            uri = entry.get("uri") or entry.get("url")
+            if isinstance(uri, str):
+                peers.append(uri)
+        elif isinstance(entry, str):
+            peers.append(entry)
+    port, ports = derive_live_port(cfg)
+    fields = {
+        "network_name": ni.get("network_name"),
+        "network_secret": ni.get("network_secret"),
+        "peers": peers,
+        "port": port,
+        "subnet": derive_live_subnet(cfg, node_data),
+    }
+    meta = {"port_values": ports, "node": node_data, "config": cfg}
+    return fields, meta
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    try:
+        archive_data, _ = load_archive()
+        if archive_data is None:
+            payload = {"status": "archive_missing", "archive": str(ARCHIVE_PATH)}
+            emit(payload, args.json, f"archive=missing path={ARCHIVE_PATH}")
+            return 1
+        archive = pick_archive_fields(archive_data)
+        live, meta = live_global_fields()
+    except EtmError as exc:
+        emit({"status": "error", "error": str(exc)}, args.json, f"error={exc}")
+        return exc.code
+    diffs = []
+    for field in GLOBAL_FIELDS:
+        a = archive.get(field)
+        l = live.get(field)
+        if field == "peers":
+            a_cmp = sorted(a or []) if isinstance(a, list) else a
+            l_cmp = sorted(l or []) if isinstance(l, list) else l
+        elif field == "port":
+            ports = meta.get("port_values") or []
+            same = str(a) == str(l) or (a is not None and any(str(a) == str(p) for p in ports))
+            if same:
+                continue
+            diffs.append({"field": "port", "archive": a, "live": l})
+            continue
+        else:
+            a_cmp, l_cmp = a, l
+        if a_cmp != l_cmp:
+            if field == "network_secret":
+                diffs.append({"field": field, "archive": "<redacted>", "live": "<redacted>"})
+            else:
+                diffs.append({"field": field, "archive": a, "live": l})
+    status = "different" if diffs else "same"
+    payload = {"status": status, "archive": str(ARCHIVE_PATH), "differences": diffs}
+    if args.json:
+        emit(payload, True)
+    elif diffs:
+        for d in diffs:
+            av = d["archive"]
+            lv = d["live"]
+            def show(v):
+                return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
+            print(f"diff {d['field']}: archive={show(av)} live={show(lv)}")
+    else:
+        print("same")
+    return 1 if diffs else 0
+
+
+def get_peers() -> list[dict]:
+    proc = run_easytier(["peer"])
+    if proc.returncode != 0:
+        return []
+    try:
+        data = parse_json_output(proc.stdout)
+    except Exception:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def decode_ipv4_int(value) -> str:
+    try:
+        return socket.inet_ntoa(struct.pack("!I", int(value)))
+    except Exception:
+        return str(value)
+
+
+def parse_addr_obj(obj, default_port=None):
+    if not isinstance(obj, dict):
+        return None, None
+    ip = None
+    if isinstance(obj.get("ipv4"), dict):
+        ip = decode_ipv4_int(obj["ipv4"].get("addr"))
+    else:
+        ip = obj.get("ip") or obj.get("ipv4")
+    port = obj.get("port", default_port)
+    try:
+        port = int(port) if port is not None else None
+    except Exception:
+        port = None
+    return ip, port
+
+
+def get_forwards() -> list[dict]:
+    proc = run_easytier(["port-forward", "list"])
+    if proc.returncode != 0:
+        raise EtmError("easytier-cli port-forward list failed", 3)
+    try:
+        data = parse_json_output(proc.stdout)
+    except Exception as exc:
+        raise EtmError(f"cannot parse port-forward list: {exc}", 2) from exc
+    rules = []
+    if isinstance(data, dict):
+        cfgs = data.get("cfgs") or []
+        for item in cfgs:
+            if not isinstance(item, dict):
+                continue
+            bind_ip, bind_port = parse_addr_obj(item.get("bind_addr"))
+            dst_ip, dst_port = parse_addr_obj(item.get("dst_addr"))
+            proto = str(item.get("socket_type") or item.get("proto") or "tcp").lower()
+            if proto == "tcp":
+                proto = "tcp"
+            rules.append({"proto": proto, "bind_ip": bind_ip, "bind_port": bind_port, "dst_ip": dst_ip, "dst_port": dst_port})
+    return rules
+
+
+def is_ipv4(value: str) -> bool:
+    try:
+        ipaddress.IPv4Address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_peer(value: str | None, local_ip: str, forwards: list[dict], peers: list[dict]) -> str:
+    if value:
+        if is_ipv4(value):
+            return value
+        for p in peers:
+            if p.get("hostname") == value and isinstance(p.get("ipv4"), str):
+                return strip_cidr(p["ipv4"])
+        try:
+            return socket.gethostbyname(value)
+        except OSError as exc:
+            raise EtmError(f"cannot resolve peer {value}: {exc}", 3) from exc
+    candidates = []
+    for f in forwards:
+        ip = f.get("dst_ip")
+        if ip and ip != local_ip and ip not in candidates:
+            candidates.append(ip)
+    if len(candidates) == 1:
+        return candidates[0]
+    remote = []
+    for p in peers:
+        if str(p.get("cost", "")).lower() == "local":
+            continue
+        ip = strip_cidr(str(p.get("ipv4") or ""))
+        if ip and ip != local_ip and ip not in remote:
+            remote.append(ip)
+    if len(remote) == 1:
+        return remote[0]
+    if len(candidates) > 1 or len(remote) > 1:
+        raise EtmError("multiple peers found; pass --peer <host|ipv4>", 3)
+    raise EtmError("no peer found; pass --peer <host|ipv4>", 3)
+
+
+def find_log_file() -> Path | None:
+    env = os.environ.get("ETM_LOG_FILE")
+    if env and Path(env).is_file():
+        return Path(env)
+    cands: list[Path] = []
+    proc_root = Path("/proc")
+    for pid in proc_root.iterdir():
+        if not pid.name.isdigit():
+            continue
+        try:
+            cmd = (pid / "cmdline").read_bytes().decode("utf-8", "ignore")
+        except OSError:
+            continue
+        if "easytier-core" not in cmd:
+            continue
+        try:
+            cwd = Path(os.readlink(pid / "cwd"))
+            for name in ("easytier.log",):
+                p = cwd / name
+                if p.is_file():
+                    cands.append(p)
+        except OSError:
+            pass
+        try:
+            for fd in (pid / "fd").iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if target.endswith(".log") and "easytier" in os.path.basename(target):
+                    p = Path(target)
+                    if p.is_file():
+                        cands.append(p)
+        except OSError:
+            pass
+    home = Path.home()
+    cands += [
+        Path.cwd() / "easytier.log",
+        home / "easytier/easytier.log",
+        home / "easytier/logs/easytier.log",
+        home / ".local/share/easytier/easytier.log",
+    ]
+    seen = []
+    for p in cands:
+        if p not in seen and p.is_file():
+            seen.append(p)
+    if not seen:
+        return None
+    return max(seen, key=lambda p: p.stat().st_mtime)
+
+
+def get_logger_level() -> str | None:
+    proc = run_easytier(["logger", "get"])
+    if proc.returncode != 0:
+        return None
+    try:
+        return str(parse_json_output(proc.stdout).get("level") or "").upper() or None
+    except Exception:
+        return None
+
+
+def set_logger_level(level: str) -> bool:
+    proc = run_easytier(["logger", "set", level.lower()])
+    return proc.returncode == 0
+
+
+def read_log_delta(path: Path, offset: int) -> tuple[str, int]:
+    try:
+        size = path.stat().st_size
+        if size < offset:
+            offset = 0
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            data = fh.read()
+        return data.decode("utf-8", "replace"), offset + len(data)
+    except OSError:
+        return "", offset
+
+
+def find_free_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    try:
+        if args.timeout <= 0:
+            raise EtmError("--timeout must be > 0", 3)
+        ports_arg: list[int] = []
+        if args.port:
+            for group in args.port:
+                ports_arg.extend(group)
+        for p in ports_arg:
+            if not (1 <= p <= 65535):
+                raise EtmError(f"invalid port: {p}", 3)
+        connected, node_data, _ = query_node()
+        if not connected:
+            payload = {"tunnel": "unverified", "reason": "not_connected"}
+            emit(payload, args.json, "tunnel=unverified reason=not_connected")
+            return 2
+        local_ip = strip_cidr(str(node_data.get("ipv4_addr") or node_data.get("ipv4") or ""))
+        peers = get_peers()
+        try:
+            forwards = get_forwards()
+        except EtmError:
+            forwards = []
+        peer_ip = resolve_peer(args.peer, local_ip, forwards, peers)
+        stale = [f for f in forwards if f.get("dst_ip") != peer_ip]
+        if ports_arg:
+            candidates = list(dict.fromkeys(ports_arg))
+        else:
+            existing_ports = []
+            for f in forwards:
+                if f.get("dst_ip") == peer_ip and f.get("dst_port"):
+                    p = int(f["dst_port"])
+                    if p not in existing_ports:
+                        existing_ports.append(p)
+            # Prefer common candidate ports first, then remaining historical ports.
+            candidates = [p for p in DEFAULT_PORTS if (p in existing_ports or not existing_ports)]
+            for p in existing_ports:
+                if p not in candidates:
+                    candidates.append(p)
+            if not candidates:
+                candidates = list(DEFAULT_PORTS)
+        # Make sure INFO lines are emitted when possible.
+        orig_level = None
+        level_changed = False
+        try:
+            orig_level = get_logger_level()
+            if orig_level and orig_level != "TRACE":
+                level_changed = set_logger_level("trace")
+            log_file = find_log_file()
+            if log_file is None:
+                payload = {"tunnel": "unverified", "reason": "log_unavailable", "peer": peer_ip}
+                emit(payload, args.json, f"tunnel=unverified reason=log_unavailable peer={peer_ip}")
+                return 3
+            attempts = []
+            for port in candidates:
+                local_port = find_free_port()
+                bind_addr = f"127.0.0.1:{local_port}"
+                dst_addr = f"{peer_ip}:{port}"
+                proc = run_easytier(["port-forward", "add", "tcp", bind_addr, dst_addr], timeout=10)
+                if proc.returncode != 0:
+                    msg = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    attempts.append({"port": port, "bind": bind_addr, "status": "add_failed", "error": msg[0] if msg else "add failed"})
+                    continue
+                offset = log_file.stat().st_size
+                found = None
+                failure_seen = None
+                try:
+                    sock = None
+                    conn_deadline = time.time() + min(2.0, max(0.5, args.timeout))
+                    while time.time() < conn_deadline:
+                        try:
+                            sock = socket.create_connection(("127.0.0.1", local_port), timeout=0.5)
+                            break
+                        except OSError:
+                            time.sleep(0.1)
+                    if sock is None:
+                        attempts.append({"port": port, "bind": bind_addr, "status": "local_connect_failed"})
+                        continue
+                    deadline = time.time() + args.timeout
+                    try:
+                        while time.time() < deadline:
+                            chunk, offset = read_log_delta(log_file, offset)
+                            for line in chunk.splitlines():
+                                if MARKER in line and peer_ip in line and f":{port}" in line:
+                                    found = line.strip()
+                                    break
+                                if "port-forward connect failed" in line and peer_ip in line and f":{port}" in line:
+                                    failure_seen = line.strip()
+                            if found:
+                                break
+                            if failure_seen:
+                                break
+                            time.sleep(0.15)
+                    finally:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                finally:
+                    # Always remove the temporary forward.
+                    run_easytier(["port-forward", "remove", "tcp", bind_addr, dst_addr], timeout=10)
+                if not found:
+                    # Logs may flush only after the socket closes / forward is removed.
+                    time.sleep(0.2)
+                    chunk, offset = read_log_delta(log_file, offset)
+                    for line in chunk.splitlines():
+                        if MARKER in line and peer_ip in line and f":{port}" in line:
+                            found = line.strip()
+                            break
+                        if "port-forward connect failed" in line and peer_ip in line and f":{port}" in line:
+                            failure_seen = line.strip()
+                if found:
+                    payload = {
+                        "tunnel": "connected",
+                        "peer": peer_ip,
+                        "port": port,
+                        "bind": bind_addr,
+                        "evidence": found,
+                        "stale_forwards": stale,
+                        "attempts": attempts + [{"port": port, "bind": bind_addr, "status": "connected"}],
+                    }
+                    emit(payload, args.json, f"tunnel=connected evidence={json.dumps(found, ensure_ascii=False)}")
+                    return 0
+                attempts.append({
+                    "port": port,
+                    "bind": bind_addr,
+                    "status": "no_handshake",
+                    "error": failure_seen.split("error=", 1)[-1][:200] if failure_seen else "timeout",
+                })
+            payload = {"tunnel": "unverified", "reason": "no_handshake", "peer": peer_ip, "stale_forwards": stale, "attempts": attempts}
+            emit(payload, args.json, f"tunnel=unverified reason=no_handshake peer={peer_ip}")
+            return 2
+        finally:
+            if level_changed and orig_level:
+                set_logger_level(orig_level.lower())
+    except EtmError as exc:
+        emit({"tunnel": "unverified", "reason": "error", "error": str(exc)}, args.json, f"tunnel=unverified reason=error detail={exc}")
+        return exc.code
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    try:
+        connected, node_data, _ = query_node()
+        peers = get_peers() if connected else []
+    except EtmError as exc:
+        emit({"error": str(exc)}, args.json, f"error={exc}")
+        return exc.code
+    host_map: dict[str, list[dict]] = {}
+    ip_map: dict[str, list[dict]] = {}
+    for p in peers:
+        h = p.get("hostname")
+        ip = p.get("ipv4")
+        if h:
+            host_map.setdefault(h, []).append(p)
+        if ip:
+            ip_map.setdefault(ip, []).append(p)
+    collisions = []
+    for h, items in host_map.items():
+        if len(items) > 1:
+            collisions.append({"kind": "hostname", "value": h, "peers": [{"ipv4": x.get("ipv4"), "hostname": x.get("hostname"), "cost": x.get("cost")} for x in items]})
+    for ip, items in ip_map.items():
+        if len(items) > 1:
+            collisions.append({"kind": "ipv4", "value": ip, "peers": [{"ipv4": x.get("ipv4"), "hostname": x.get("hostname"), "cost": x.get("cost")} for x in items]})
+    nics = [name for _, name in socket.if_nameindex() if name.startswith(("tun", "utun", "wg"))]
+    payload = {"connected": connected, "collisions": collisions, "virtual_nics": nics}
+    if args.json:
+        emit(payload, True)
+    else:
+        if collisions:
+            for c in collisions:
+                print(f"collision kind={c['kind']} value={c['value']}")
+        else:
+            print("collisions=none")
+        print(f"virtual_nics={','.join(nics) if nics else 'none'}")
+    return 1 if collisions else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="etm", description="Thin read-mostly CLI for the easytier-mesh skill")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("status", help="show EasyTier connection status")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("verify", help="verify tunnel via port-forward data-plane connected handshake")
+    p.add_argument("--peer", help="peer hostname or IPv4")
+    p.add_argument("--port", action="append", nargs="+", type=int, help="candidate destination port(s); repeatable")
+    p.add_argument("--timeout", type=float, default=3.0, help="per-port wait seconds (default: 3)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("archive", help="read local easytier-mesh archive")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_archive)
+
+    p = sub.add_parser("diff", help="compare archive with live EasyTier node config")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_diff)
+
+    p = sub.add_parser("doctor", help="local self-check: collisions and virtual NICs")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_doctor)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return int(args.func(args))
+    except EtmError as exc:
+        as_json = bool(getattr(args, "json", False))
+        emit({"error": str(exc)}, as_json, f"error={exc}")
+        return exc.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
