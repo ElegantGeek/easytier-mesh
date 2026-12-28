@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""etm — thin read-mostly CLI for the easytier-mesh skill (stdlib only)."""
+"""etm — thin CLI for the easytier-mesh skill (stdlib only)."""
 
 from __future__ import annotations
 
@@ -9,19 +9,26 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import time
 import tomllib
+import uuid
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 MARKER = "port-forward data-plane connected"
 ARCHIVE_PATH = Path(os.environ.get("ETM_ARCHIVE_PATH", "~/.easytier-mesh/easytier-mesh.toml")).expanduser()
+STATE_PATH = ARCHIVE_PATH.parent / "instances.json"
+RESCUE_LOG_DIR = ARCHIVE_PATH.parent / "logs"
+RESCUE_CONFIG_DIR = ARCHIVE_PATH.parent / "instances"
 GLOBAL_FIELDS = ("network_name", "network_secret", "peers", "port", "subnet")
 DEFAULT_PORTS = [5555, 8787, 22, 80, 443]
+CTX: dict[str, str | None] = {"rpc": None, "log_file": None}
 
 
 class EtmError(Exception):
@@ -38,12 +45,72 @@ def emit(payload: dict, as_json: bool, text: str | None = None) -> None:
         print(text)
 
 
+def normalize_rpc(portal: str | None) -> str | None:
+    if not portal:
+        return None
+    value = str(portal).strip()
+    if "://" in value:
+        value = value.split("://", 1)[1]
+    host, sep, port = value.rpartition(":")
+    if not sep or not port.isdigit():
+        return value
+    if host in ("", "0.0.0.0", "::", "[::]", "*"):
+        host = "127.0.0.1"
+    return f"{host}:{port}"
+
+
+def rpc_port(portal: str | None) -> int | None:
+    normalized = normalize_rpc(portal)
+    if not normalized or ":" not in normalized:
+        return None
+    try:
+        return int(normalized.rsplit(":", 1)[1])
+    except ValueError:
+        return None
+
+
+def active_rpc() -> str | None:
+    return CTX.get("rpc")
+
+
+def managed_rescue_rpc() -> str | None:
+    try:
+        state = load_state()
+    except Exception:
+        return None
+    for entry in reversed(state.get("instances", [])):
+        try:
+            pid = int(entry.get("pid") or 0)
+        except Exception:
+            continue
+        rpc = entry.get("rpc_portal")
+        if rpc and pid and proc_is_easytier_core(pid):
+            return normalize_rpc(rpc)
+    return None
+
+
+def effective_rpc(rpc: str | None = None) -> str | None:
+    explicit = normalize_rpc(rpc) if rpc is not None else active_rpc()
+    if explicit:
+        return explicit
+    procs = list_easytier_processes()
+    if len(procs) == 1:
+        return procs[0].get("rpc_query")
+    if len(procs) > 1:
+        managed = managed_rescue_rpc()
+        if managed:
+            return managed
+    return None
+
+
 def find_easytier_cli() -> str:
     candidates = [os.environ.get("ETM_EASYTIER_CLI"), shutil.which("easytier-cli")]
     home = Path.home()
     candidates += [
         str(home / "easytier/easytier-linux-x86_64/easytier-cli"),
         str(home / "easytier/bin/easytier-cli"),
+        str(home / ".local/easytier/easytier-linux-x86_64/easytier-cli"),
+        str(home / ".local/easytier/bin/easytier-cli"),
     ]
     for candidate in candidates:
         if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
@@ -51,12 +118,32 @@ def find_easytier_cli() -> str:
     raise EtmError("easytier-cli not found; set ETM_EASYTIER_CLI or add it to PATH", 3)
 
 
-def run_easytier(args: list[str], timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+def find_easytier_core() -> str:
+    candidates = [os.environ.get("ETM_EASYTIER_CORE"), shutil.which("easytier-core")]
+    home = Path.home()
+    candidates += [
+        str(home / "easytier/easytier-linux-x86_64/easytier-core"),
+        str(home / "easytier/bin/easytier-core"),
+        str(home / ".local/easytier/easytier-linux-x86_64/easytier-core"),
+        str(home / ".local/easytier/bin/easytier-core"),
+    ]
+    try:
+        cli = find_easytier_cli()
+        candidates.append(str(Path(cli).with_name("easytier-core")))
+    except EtmError:
+        pass
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise EtmError("easytier-core not found; set ETM_EASYTIER_CORE or install EasyTier", 3)
+
+
+def run_easytier(args: list[str], timeout: float = 15.0, rpc: str | None = None) -> subprocess.CompletedProcess[str]:
     cli = find_easytier_cli()
     cmd = [cli]
-    rpc = os.environ.get("ETM_RPC_PORTAL") or os.environ.get("ETM_EASYTIER_RPC_PORTAL")
-    if rpc:
-        cmd += ["-p", rpc]
+    selected_rpc = effective_rpc(rpc)
+    if selected_rpc:
+        cmd += ["-p", selected_rpc]
     cmd += ["-o", "json"] + args
     try:
         return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
@@ -84,10 +171,10 @@ def parse_json_output(text: str):
     return json.loads(text)
 
 
-def query_node() -> tuple[bool, dict, str]:
+def query_node(rpc: str | None = None) -> tuple[bool, dict, str]:
     """Return (connected, node_dict, raw_error)."""
     try:
-        proc = run_easytier(["node"])
+        proc = run_easytier(["node"], rpc=rpc)
     except EtmError as exc:
         if exc.code == 3:
             raise
@@ -107,7 +194,6 @@ def query_node() -> tuple[bool, dict, str]:
         if ipv4_addr:
             return True, data, ""
         return False, data, ""
-    # Fallback for table output if a build ignores -o json.
     m = re.search(r"\|\s*Virtual IP\s*\|\s*([0-9a-fA-F:.]+)(?:/\d+)?\s*\|", raw)
     if m:
         return True, {"ipv4_addr": m.group(1), "hostname": ""}, ""
@@ -117,7 +203,218 @@ def query_node() -> tuple[bool, dict, str]:
 
 
 def strip_cidr(addr: str) -> str:
-    return addr.split("/", 1)[0] if addr else ""
+    return str(addr).split("/", 1)[0] if addr else ""
+
+
+def node_identity(node_data: dict) -> dict:
+    return {
+        "hostname": str(node_data.get("hostname") or ""),
+        "ipv4": strip_cidr(str(node_data.get("ipv4_addr") or node_data.get("ipv4") or "")),
+    }
+
+
+def parse_proc_args(pid_dir: Path) -> dict | None:
+    try:
+        raw = (pid_dir / "cmdline").read_bytes()
+    except OSError:
+        return None
+    parts = [p.decode("utf-8", "ignore") for p in raw.split(b"\x00") if p]
+    if not parts or "easytier-core" not in os.path.basename(parts[0]):
+        return None
+    config_path = rpc_portal = hostname_flag = ipv4_flag = file_log_dir = None
+    i = 1
+    while i < len(parts):
+        arg = parts[i]
+        nxt = parts[i + 1] if i + 1 < len(parts) else None
+        if arg in ("-c", "--config-file", "--config"):
+            config_path = nxt
+            i += 2
+            continue
+        if arg.startswith("--config-file=") or arg.startswith("--config="):
+            config_path = arg.split("=", 1)[1]
+        elif arg in ("--rpc-portal", "-r"):
+            rpc_portal = nxt
+            i += 2
+            continue
+        elif arg.startswith("--rpc-portal="):
+            rpc_portal = arg.split("=", 1)[1]
+        elif arg == "--hostname":
+            hostname_flag = nxt
+            i += 2
+            continue
+        elif arg.startswith("--hostname="):
+            hostname_flag = arg.split("=", 1)[1]
+        elif arg == "--ipv4":
+            ipv4_flag = nxt
+            i += 2
+            continue
+        elif arg.startswith("--ipv4="):
+            ipv4_flag = arg.split("=", 1)[1]
+        elif arg == "--file-log-dir":
+            file_log_dir = nxt
+            i += 2
+            continue
+        elif arg.startswith("--file-log-dir="):
+            file_log_dir = arg.split("=", 1)[1]
+        i += 1
+    try:
+        cwd = Path(os.readlink(pid_dir / "cwd"))
+    except OSError:
+        cwd = None
+    if config_path and cwd and not os.path.isabs(config_path):
+        config_path = str((cwd / config_path).resolve())
+    if not rpc_portal and config_path:
+        try:
+            cfg = tomllib.loads(Path(config_path).read_text(encoding="utf-8"))
+            val = cfg.get("rpc_portal")
+            if isinstance(val, int) and val > 0:
+                rpc_portal = f"127.0.0.1:{val}"
+            elif isinstance(val, str) and val.strip():
+                rpc_portal = val.strip()
+        except Exception:
+            pass
+    fd_logs: list[Path] = []
+    try:
+        for fd in (pid_dir / "fd").iterdir():
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target.endswith(".log"):
+                p = Path(target)
+                try:
+                    if p.is_file():
+                        fd_logs.append(p)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    cwd_logs: list[Path] = []
+    if cwd:
+        for rel in ("easytier.log", "logs/easytier.log"):
+            p = cwd / rel
+            try:
+                if p.is_file():
+                    cwd_logs.append(p)
+            except OSError:
+                pass
+    if file_log_dir:
+        p = Path(file_log_dir) / "easytier.log"
+        try:
+            if p.is_file():
+                cwd_logs.append(p)
+        except OSError:
+            pass
+    logs: list[Path] = []
+    for p in fd_logs + cwd_logs:
+        if p not in logs:
+            logs.append(p)
+    return {
+        "pid": int(pid_dir.name),
+        "rpc_portal": rpc_portal,
+        "rpc_query": normalize_rpc(rpc_portal) if rpc_portal else None,
+        "config_path": config_path,
+        "hostname_flag": hostname_flag,
+        "ipv4_flag": ipv4_flag,
+        "cwd": str(cwd) if cwd else None,
+        "log_paths": [str(p) for p in logs],
+    }
+
+
+def list_easytier_processes() -> list[dict]:
+    out: list[dict] = []
+    proc_root = Path("/proc")
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return out
+    for pid_dir in entries:
+        if not pid_dir.name.isdigit():
+            continue
+        info = parse_proc_args(pid_dir)
+        if info:
+            out.append(info)
+    out.sort(key=lambda x: x["pid"])
+    return out
+
+
+def select_process(rpc: str | None = None) -> dict | None:
+    procs = list_easytier_processes()
+    if not procs:
+        return None
+    selected = normalize_rpc(rpc) if rpc is not None else active_rpc()
+    if not selected and len(procs) == 1:
+        selected = procs[0].get("rpc_query")
+    elif not selected and len(procs) > 1:
+        selected = managed_rescue_rpc()
+    target = rpc_port(selected) or 15888
+    matches = [p for p in procs if (rpc_port(p.get("rpc_portal")) or 15888) == target]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        return matches[0]
+    if len(procs) == 1 and target == 15888 and not selected:
+        return procs[0]
+    return None
+
+
+def find_log_file(proc: dict | None = None, rpc: str | None = None, fallback: bool = True) -> Path | None:
+    explicit = CTX.get("log_file") or os.environ.get("ETM_LOG_FILE")
+    if explicit:
+        p = Path(str(explicit)).expanduser()
+        if p.is_file():
+            return p
+    if proc is None:
+        proc = select_process(rpc)
+    if proc:
+        for raw in proc.get("log_paths") or []:
+            p = Path(raw)
+            try:
+                if p.is_file():
+                    return p
+            except OSError:
+                continue
+        return None
+    procs = list_easytier_processes()
+    if procs or not fallback:
+        return None
+    home = Path.home()
+    cands = [
+        Path.cwd() / "easytier.log",
+        home / "easytier/easytier.log",
+        home / "easytier/logs/easytier.log",
+        home / ".local/share/easytier/easytier.log",
+    ]
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
+def read_config_identity(path: str | None) -> dict:
+    out = {"hostname": "", "ipv4": ""}
+    if not path:
+        return out
+    p = Path(path)
+    if not p.is_file():
+        return out
+    try:
+        data = tomllib.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return out
+    out["hostname"] = str(data.get("hostname") or "")
+    out["ipv4"] = strip_cidr(str(data.get("ipv4") or ""))
+    return out
+
+
+def identity_drift(live: dict, disk: dict) -> list[dict]:
+    diffs = []
+    for field in ("hostname", "ipv4"):
+        lv = str(live.get(field) or "")
+        dv = str(disk.get(field) or "")
+        if lv and dv and lv != dv:
+            diffs.append({"field": field, "config": dv, "live": lv})
+    return diffs
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -126,16 +423,58 @@ def cmd_status(args: argparse.Namespace) -> int:
     except EtmError as exc:
         emit({"status": "error", "error": str(exc)}, args.json, f"error={exc}")
         return exc.code
-    if connected:
-        ipv4_addr = str(data.get("ipv4_addr") or data.get("ipv4") or "")
-        ipv4 = strip_cidr(ipv4_addr)
-        hostname = str(data.get("hostname") or "")
-        payload = {"status": "connected", "ipv4": ipv4, "ipv4_addr": ipv4_addr, "hostname": hostname}
-        emit(payload, args.json, f"connected ipv4={ipv4} hostname={hostname}")
-        return 0
-    reason = "not_connected" if raw else "no_ipv4"
-    emit({"status": "disconnected", "reason": reason}, args.json, "disconnected")
-    return 1
+    if not connected:
+        procs_now = list_easytier_processes()
+        if len(procs_now) > 1 and not active_rpc():
+            payload = {
+                "status": "degraded",
+                "healthy": False,
+                "warnings": ["multiple_instances", "rpc_selection_required"],
+                "instances": [{"pid": p["pid"], "rpc_portal": p.get("rpc_portal") or "default:15888"} for p in procs_now],
+            }
+            emit(payload, args.json, "degraded warnings=multiple_instances,rpc_selection_required")
+            return 4
+        reason = "not_connected" if raw else "no_ipv4"
+        emit({"status": "disconnected", "reason": reason}, args.json, "disconnected")
+        return 1
+    ipv4_addr = str(data.get("ipv4_addr") or data.get("ipv4") or "")
+    ipv4 = strip_cidr(ipv4_addr)
+    hostname = str(data.get("hostname") or "")
+    warnings: list[str] = []
+    procs = list_easytier_processes()
+    if len(procs) > 1 and not effective_rpc():
+        warnings.append("multiple_instances")
+    proc = select_process()
+    if proc:
+        disk = read_config_identity(proc.get("config_path"))
+        for d in identity_drift({"hostname": hostname, "ipv4": ipv4}, disk):
+            warnings.append(f"config_drift:{d['field']}")
+    try:
+        peers = get_peers()
+    except Exception:
+        peers = []
+    for c in peer_identity_conflicts(peers, local_hostname=hostname, local_ip=ipv4, only_local=True):
+        warnings.append(f"identity_collision:{c['kind']}:{c['value']}")
+    log_path = find_log_file(proc)
+    degraded = bool(warnings)
+    payload = {
+        "status": "degraded" if degraded else "connected",
+        "healthy": not degraded,
+        "warnings": warnings,
+        "ipv4": ipv4,
+        "ipv4_addr": ipv4_addr,
+        "hostname": hostname,
+        "rpc": effective_rpc() or "default",
+        "pid": proc["pid"] if proc else None,
+        "log_file": str(log_path) if log_path else None,
+    }
+    if args.json:
+        emit(payload, True)
+    else:
+        w = f" warnings={','.join(warnings)}" if warnings else ""
+        label = "degraded" if degraded else "connected"
+        print(f"{label} ipv4={ipv4} hostname={hostname}{w}")
+    return 4 if degraded else 0
 
 
 def load_archive() -> tuple[dict | None, dict]:
@@ -200,15 +539,14 @@ def _json_string_value(value) -> str:
     if isinstance(value, str):
         return value
     if isinstance(value, dict):
-        # Some builds wrap TOML in {"config": "..."}
         if isinstance(value.get("config"), str):
             return value["config"]
         return json.dumps(value, ensure_ascii=False)
     raise EtmError("unexpected node config JSON shape", 2)
 
 
-def get_live_config() -> tuple[dict, dict]:
-    connected, node_data, raw = query_node()
+def get_live_config(rpc: str | None = None) -> tuple[dict, dict]:
+    connected, node_data, raw = query_node(rpc)
     if not connected:
         raise EtmError("easytier node is not connected; live config unavailable", 3)
     cfg = None
@@ -218,7 +556,7 @@ def get_live_config() -> tuple[dict, dict]:
         except Exception:
             cfg = None
     if cfg is None:
-        proc = run_easytier(["node", "config"])
+        proc = run_easytier(["node", "config"], rpc=rpc)
         if proc.returncode != 0:
             raise EtmError("easytier-cli node config failed", 3)
         try:
@@ -247,7 +585,6 @@ def derive_live_port(cfg: dict) -> tuple[int | None, list[int]]:
         except ValueError:
             continue
     if not ports:
-        # easytier default listener port
         return 11010, [11010]
     return ports[0], ports
 
@@ -274,8 +611,8 @@ def derive_live_subnet(cfg: dict, node_data: dict) -> str | None:
     return None
 
 
-def live_global_fields() -> tuple[dict, dict]:
-    cfg, node_data = get_live_config()
+def live_global_fields(rpc: str | None = None) -> tuple[dict, dict]:
+    cfg, node_data = get_live_config(rpc)
     ni = cfg.get("network_identity") if isinstance(cfg.get("network_identity"), dict) else {}
     peers = []
     raw_peers = cfg.get("peer") or cfg.get("peers") or []
@@ -333,24 +670,36 @@ def cmd_diff(args: argparse.Namespace) -> int:
                 diffs.append({"field": field, "archive": "<redacted>", "live": "<redacted>"})
             else:
                 diffs.append({"field": field, "archive": a, "live": l})
-    status = "different" if diffs else "same"
-    payload = {"status": status, "archive": str(ARCHIVE_PATH), "differences": diffs}
+    identity_diffs = []
+    proc = select_process()
+    if proc:
+        disk = read_config_identity(proc.get("config_path"))
+        identity_diffs = identity_drift(node_identity(meta["node"]), disk)
+    status = "different" if (diffs or identity_diffs) else "same"
+    payload = {
+        "status": status,
+        "archive": str(ARCHIVE_PATH),
+        "differences": diffs,
+        "identity_differences": identity_diffs,
+        "pid": proc["pid"] if proc else None,
+        "log_file": str(find_log_file(proc)) if proc and find_log_file(proc) else None,
+    }
     if args.json:
         emit(payload, True)
-    elif diffs:
+    elif diffs or identity_diffs:
+        def show(v):
+            return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
         for d in diffs:
-            av = d["archive"]
-            lv = d["live"]
-            def show(v):
-                return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
-            print(f"diff {d['field']}: archive={show(av)} live={show(lv)}")
+            print(f"diff {d['field']}: archive={show(d['archive'])} live={show(d['live'])}")
+        for d in identity_diffs:
+            print(f"identity_diff {d['field']}: config={d['config']} live={d['live']}")
     else:
         print("same")
-    return 1 if diffs else 0
+    return 1 if (diffs or identity_diffs) else 0
 
 
-def get_peers() -> list[dict]:
-    proc = run_easytier(["peer"])
+def get_peers(rpc: str | None = None) -> list[dict]:
+    proc = run_easytier(["peer"], rpc=rpc)
     if proc.returncode != 0:
         return []
     try:
@@ -358,6 +707,42 @@ def get_peers() -> list[dict]:
     except Exception:
         return []
     return data if isinstance(data, list) else []
+
+
+def peer_identity_conflicts(peers: list[dict], local_hostname: str = "", local_ip: str = "", only_local: bool = False) -> list[dict]:
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for p in peers:
+        for kind, key in (("hostname", "hostname"), ("ipv4", "ipv4")):
+            val = str(p.get(key) or "").strip()
+            if val:
+                groups.setdefault((kind, val), []).append(p)
+    collisions = []
+    for (kind, value), items in groups.items():
+        ids = []
+        for p in items:
+            pid = str(p.get("id") or p.get("peer_id") or p.get("inst_id") or "")
+            if pid:
+                ids.append(pid)
+        distinct = len(set(ids)) if ids else len(items)
+        if len(items) > 1 and distinct > 1:
+            is_local = (kind == "hostname" and value == local_hostname) or (kind == "ipv4" and value == local_ip)
+            if only_local and not is_local:
+                continue
+            collisions.append({
+                "kind": kind,
+                "value": value,
+                "local": is_local,
+                "peers": [
+                    {
+                        "id": str(x.get("id") or x.get("peer_id") or ""),
+                        "ipv4": x.get("ipv4"),
+                        "hostname": x.get("hostname"),
+                        "cost": x.get("cost"),
+                    }
+                    for x in items
+                ],
+            })
+    return collisions
 
 
 def decode_ipv4_int(value) -> str:
@@ -370,7 +755,6 @@ def decode_ipv4_int(value) -> str:
 def parse_addr_obj(obj, default_port=None):
     if not isinstance(obj, dict):
         return None, None
-    ip = None
     if isinstance(obj.get("ipv4"), dict):
         ip = decode_ipv4_int(obj["ipv4"].get("addr"))
     else:
@@ -383,8 +767,8 @@ def parse_addr_obj(obj, default_port=None):
     return ip, port
 
 
-def get_forwards() -> list[dict]:
-    proc = run_easytier(["port-forward", "list"])
+def get_forwards(rpc: str | None = None) -> list[dict]:
+    proc = run_easytier(["port-forward", "list"], rpc=rpc)
     if proc.returncode != 0:
         raise EtmError("easytier-cli port-forward list failed", 3)
     try:
@@ -400,8 +784,6 @@ def get_forwards() -> list[dict]:
             bind_ip, bind_port = parse_addr_obj(item.get("bind_addr"))
             dst_ip, dst_port = parse_addr_obj(item.get("dst_addr"))
             proto = str(item.get("socket_type") or item.get("proto") or "tcp").lower()
-            if proto == "tcp":
-                proto = "tcp"
             rules.append({"proto": proto, "bind_ip": bind_ip, "bind_port": bind_port, "dst_ip": dst_ip, "dst_port": dst_port})
     return rules
 
@@ -446,59 +828,8 @@ def resolve_peer(value: str | None, local_ip: str, forwards: list[dict], peers: 
     raise EtmError("no peer found; pass --peer <host|ipv4>", 3)
 
 
-def find_log_file() -> Path | None:
-    env = os.environ.get("ETM_LOG_FILE")
-    if env and Path(env).is_file():
-        return Path(env)
-    cands: list[Path] = []
-    proc_root = Path("/proc")
-    for pid in proc_root.iterdir():
-        if not pid.name.isdigit():
-            continue
-        try:
-            cmd = (pid / "cmdline").read_bytes().decode("utf-8", "ignore")
-        except OSError:
-            continue
-        if "easytier-core" not in cmd:
-            continue
-        try:
-            cwd = Path(os.readlink(pid / "cwd"))
-            for name in ("easytier.log",):
-                p = cwd / name
-                if p.is_file():
-                    cands.append(p)
-        except OSError:
-            pass
-        try:
-            for fd in (pid / "fd").iterdir():
-                try:
-                    target = os.readlink(fd)
-                except OSError:
-                    continue
-                if target.endswith(".log") and "easytier" in os.path.basename(target):
-                    p = Path(target)
-                    if p.is_file():
-                        cands.append(p)
-        except OSError:
-            pass
-    home = Path.home()
-    cands += [
-        Path.cwd() / "easytier.log",
-        home / "easytier/easytier.log",
-        home / "easytier/logs/easytier.log",
-        home / ".local/share/easytier/easytier.log",
-    ]
-    seen = []
-    for p in cands:
-        if p not in seen and p.is_file():
-            seen.append(p)
-    if not seen:
-        return None
-    return max(seen, key=lambda p: p.stat().st_mtime)
-
-
-def get_logger_level() -> str | None:
-    proc = run_easytier(["logger", "get"])
+def get_logger_level(rpc: str | None = None) -> str | None:
+    proc = run_easytier(["logger", "get"], rpc=rpc)
     if proc.returncode != 0:
         return None
     try:
@@ -507,8 +838,8 @@ def get_logger_level() -> str | None:
         return None
 
 
-def set_logger_level(level: str) -> bool:
-    proc = run_easytier(["logger", "set", level.lower()])
+def set_logger_level(level: str, rpc: str | None = None) -> bool:
+    proc = run_easytier(["logger", "set", level.lower()], rpc=rpc)
     return proc.returncode == 0
 
 
@@ -525,13 +856,99 @@ def read_log_delta(path: Path, offset: int) -> tuple[str, int]:
         return "", offset
 
 
-def find_free_port() -> int:
+def line_has_marker(line: str, peer_ip: str, port: int) -> bool:
+    return MARKER in line and peer_ip in line and (f":{port}" in line or f"port={port}" in line)
+
+
+def find_free_port(start: int = 0, end: int = 0) -> int:
+    if start and end:
+        for port in range(start, end + 1):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    s.bind(("127.0.0.1", port))
+                    return port
+                except OSError:
+                    continue
+        raise EtmError(f"no free port in {start}-{end}", 3)
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
     finally:
         s.close()
+
+
+def probe_existing_forward(
+    f: dict,
+    peer_ip: str,
+    log_file: Path,
+    timeout: float,
+) -> dict:
+    bind_ip = str(f.get("bind_ip") or "127.0.0.1")
+    if bind_ip in ("0.0.0.0", ""):
+        bind_ip = "127.0.0.1"
+    bind_port = f.get("bind_port")
+    dst_port = f.get("dst_port")
+    result = {
+        "bind": f"{bind_ip}:{bind_port}",
+        "dst": f"{peer_ip}:{dst_port}",
+        "state": "connect_failed",
+        "evidence": None,
+    }
+    if not bind_port or not dst_port:
+        result["error"] = "invalid forward addresses"
+        return result
+    try:
+        sock = socket.create_connection((bind_ip, int(bind_port)), timeout=1.0)
+    except OSError as exc:
+        result["error"] = str(exc)
+        return result
+    offset = log_file.stat().st_size
+    evidence = None
+    deadline = time.time() + timeout
+    try:
+        while time.time() < deadline:
+            chunk, offset = read_log_delta(log_file, offset)
+            for line in chunk.splitlines():
+                if line_has_marker(line, peer_ip, int(dst_port)):
+                    evidence = line.strip()
+                    break
+            if evidence:
+                break
+            time.sleep(0.15)
+        if evidence:
+            result["state"] = "handshake_connected"
+            result["evidence"] = evidence
+            return result
+        time.sleep(0.2)
+        chunk, offset = read_log_delta(log_file, offset)
+        for line in chunk.splitlines():
+            if line_has_marker(line, peer_ip, int(dst_port)):
+                evidence = line.strip()
+                break
+        if evidence:
+            result["state"] = "handshake_connected"
+            result["evidence"] = evidence
+            return result
+        try:
+            sock.settimeout(0.5)
+            data = sock.recv(1)
+            if data == b"":
+                result["state"] = "closed"
+            else:
+                result["state"] = "data"
+        except socket.timeout:
+            result["state"] = "open"
+        except OSError as exc:
+            result["state"] = "closed"
+            result["error"] = str(exc)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return result
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -541,13 +958,26 @@ def cmd_verify(args: argparse.Namespace) -> int:
         ports_arg: list[int] = []
         if args.port:
             for group in args.port:
-                ports_arg.extend(group)
+                if isinstance(group, list):
+                    ports_arg.extend(group)
+                else:
+                    ports_arg.append(group)
         for p in ports_arg:
             if not (1 <= p <= 65535):
                 raise EtmError(f"invalid port: {p}", 3)
+        if not effective_rpc():
+            procs_now = list_easytier_processes()
+            if len(procs_now) > 1:
+                payload = {
+                    "tunnel": "unverified",
+                    "reason": "multiple_instances",
+                    "instances": [{"pid": p["pid"], "rpc_portal": p.get("rpc_portal") or "default:15888"} for p in procs_now],
+                }
+                emit(payload, args.json, "tunnel=unverified reason=multiple_instances")
+                return 3
         connected, node_data, _ = query_node()
         if not connected:
-            payload = {"tunnel": "unverified", "reason": "not_connected"}
+            payload = {"tunnel": "unverified", "reason": "not_connected", "rpc": effective_rpc() or "default"}
             emit(payload, args.json, "tunnel=unverified reason=not_connected")
             return 2
         local_ip = strip_cidr(str(node_data.get("ipv4_addr") or node_data.get("ipv4") or ""))
@@ -567,25 +997,29 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     p = int(f["dst_port"])
                     if p not in existing_ports:
                         existing_ports.append(p)
-            # Prefer common candidate ports first, then remaining historical ports.
-            candidates = [p for p in DEFAULT_PORTS if (p in existing_ports or not existing_ports)]
-            for p in existing_ports:
-                if p not in candidates:
-                    candidates.append(p)
+            common = [p for p in DEFAULT_PORTS if p in existing_ports]
+            others = [p for p in existing_ports if p not in common]
+            candidates = list(dict.fromkeys(common + others[:3]))
             if not candidates:
                 candidates = list(DEFAULT_PORTS)
-        # Make sure INFO lines are emitted when possible.
+        proc_info = select_process()
+        log_file = find_log_file(proc_info)
+        if log_file is None:
+            payload = {
+                "tunnel": "unverified",
+                "reason": "log_unavailable",
+                "peer": peer_ip,
+                "rpc": effective_rpc() or "default",
+                "pid": proc_info["pid"] if proc_info else None,
+            }
+            emit(payload, args.json, f"tunnel=unverified reason=log_unavailable peer={peer_ip}")
+            return 3
         orig_level = None
         level_changed = False
         try:
             orig_level = get_logger_level()
             if orig_level and orig_level != "TRACE":
                 level_changed = set_logger_level("trace")
-            log_file = find_log_file()
-            if log_file is None:
-                payload = {"tunnel": "unverified", "reason": "log_unavailable", "peer": peer_ip}
-                emit(payload, args.json, f"tunnel=unverified reason=log_unavailable peer={peer_ip}")
-                return 3
             attempts = []
             for port in candidates:
                 local_port = find_free_port()
@@ -616,14 +1050,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
                         while time.time() < deadline:
                             chunk, offset = read_log_delta(log_file, offset)
                             for line in chunk.splitlines():
-                                if MARKER in line and peer_ip in line and f":{port}" in line:
+                                if line_has_marker(line, peer_ip, port):
                                     found = line.strip()
                                     break
-                                if "port-forward connect failed" in line and peer_ip in line and f":{port}" in line:
+                                if "port-forward connect failed" in line and peer_ip in line and (f":{port}" in line or f"port={port}" in line):
                                     failure_seen = line.strip()
-                            if found:
-                                break
-                            if failure_seen:
+                            if found or failure_seen:
                                 break
                             time.sleep(0.15)
                     finally:
@@ -632,17 +1064,15 @@ def cmd_verify(args: argparse.Namespace) -> int:
                         except OSError:
                             pass
                 finally:
-                    # Always remove the temporary forward.
                     run_easytier(["port-forward", "remove", "tcp", bind_addr, dst_addr], timeout=10)
                 if not found:
-                    # Logs may flush only after the socket closes / forward is removed.
                     time.sleep(0.2)
                     chunk, offset = read_log_delta(log_file, offset)
                     for line in chunk.splitlines():
-                        if MARKER in line and peer_ip in line and f":{port}" in line:
+                        if line_has_marker(line, peer_ip, port):
                             found = line.strip()
                             break
-                        if "port-forward connect failed" in line and peer_ip in line and f":{port}" in line:
+                        if "port-forward connect failed" in line and peer_ip in line and (f":{port}" in line or f"port={port}" in line):
                             failure_seen = line.strip()
                 if found:
                     payload = {
@@ -650,9 +1080,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
                         "peer": peer_ip,
                         "port": port,
                         "bind": bind_addr,
+                        "mode": "temporary_forward",
                         "evidence": found,
                         "stale_forwards": stale,
                         "attempts": attempts + [{"port": port, "bind": bind_addr, "status": "connected"}],
+                        "rpc": effective_rpc() or "default",
+                        "pid": proc_info["pid"] if proc_info else None,
+                        "log_file": str(log_file),
                     }
                     emit(payload, args.json, f"tunnel=connected evidence={json.dumps(found, ensure_ascii=False)}")
                     return 0
@@ -662,8 +1096,47 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     "status": "no_handshake",
                     "error": failure_seen.split("error=", 1)[-1][:200] if failure_seen else "timeout",
                 })
-            payload = {"tunnel": "unverified", "reason": "no_handshake", "peer": peer_ip, "stale_forwards": stale, "attempts": attempts}
-            emit(payload, args.json, f"tunnel=unverified reason=no_handshake peer={peer_ip}")
+            probes = []
+            if not args.no_forward_probe:
+                for f in forwards:
+                    if f.get("proto") != "tcp" or f.get("dst_ip") != peer_ip:
+                        continue
+                    if ports_arg and f.get("dst_port") not in ports_arg:
+                        continue
+                    probe = probe_existing_forward(f, peer_ip, log_file, args.timeout)
+                    probes.append(probe)
+                    if probe.get("state") == "handshake_connected":
+                        payload = {
+                            "tunnel": "connected",
+                            "peer": peer_ip,
+                            "port": probe["dst"].rsplit(":", 1)[-1],
+                            "bind": probe["bind"],
+                            "mode": "existing_forward",
+                            "evidence": probe["evidence"],
+                            "stale_forwards": stale,
+                            "attempts": attempts,
+                            "forward_probes": probes,
+                            "rpc": effective_rpc() or "default",
+                            "pid": proc_info["pid"] if proc_info else None,
+                            "log_file": str(log_file),
+                        }
+                        emit(payload, args.json, f"tunnel=connected mode=existing_forward evidence={json.dumps(probe['evidence'], ensure_ascii=False)}")
+                        return 0
+            reachable = any(p.get("state") in ("open", "data") for p in probes)
+            port_forward_state = "reachable" if reachable else ("unreachable" if probes else "none")
+            payload = {
+                "tunnel": "unverified",
+                "reason": "no_handshake",
+                "peer": peer_ip,
+                "port_forward": port_forward_state,
+                "forward_probes": probes,
+                "stale_forwards": stale,
+                "attempts": attempts,
+                "rpc": effective_rpc() or "default",
+                "pid": proc_info["pid"] if proc_info else None,
+                "log_file": str(log_file),
+            }
+            emit(payload, args.json, f"tunnel=unverified reason=no_handshake peer={peer_ip} port_forward={port_forward_state}")
             return 2
         finally:
             if level_changed and orig_level:
@@ -676,7 +1149,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return 130
 
 
-def tail_text(path: Path, max_bytes: int = 2_000_000) -> str:
+def tail_text(path: Path | None, max_bytes: int = 4_000_000) -> str:
+    if path is None:
+        return ""
     try:
         with path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
@@ -687,9 +1162,51 @@ def tail_text(path: Path, max_bytes: int = 2_000_000) -> str:
         return ""
 
 
-def diagnose_nat(peers: list[dict]) -> dict:
-    log_file = find_log_file()
-    text = tail_text(log_file) if log_file else ""
+def parse_unhealthy_peers(text: str) -> list[dict]:
+    counts: dict[str, dict] = {}
+    pattern = re.compile(r'connect to peer error dst="([^"]+)"[^\n]*error="([^"]*)"')
+    for m in pattern.finditer(text):
+        peer, err = m.group(1), m.group(2)
+        entry = counts.setdefault(peer, {"peer": peer, "count": 0, "last_error": err})
+        entry["count"] += 1
+        entry["last_error"] = err
+    out = []
+    for entry in counts.values():
+        if entry["count"] >= 2 or "handshake timeout" in entry["last_error"].lower():
+            out.append(entry)
+    out.sort(key=lambda x: (-x["count"], x["peer"]))
+    return out
+
+
+def parse_unhealthy_peers_file(path: Path | None) -> list[dict]:
+    if path is None:
+        return []
+    counts: dict[str, dict] = {}
+    pattern = re.compile(r'connect to peer error dst="([^"]+)"[^\n]*error="([^"]*)"')
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = pattern.search(line)
+                if not m:
+                    continue
+                peer, err = m.group(1), m.group(2)
+                entry = counts.setdefault(peer, {"peer": peer, "count": 0, "last_error": err})
+                entry["count"] += 1
+                entry["last_error"] = err
+    except OSError:
+        return []
+    out = []
+    for entry in counts.values():
+        if entry["count"] >= 2 or "handshake timeout" in entry["last_error"].lower():
+            out.append(entry)
+    out.sort(key=lambda x: (-x["count"], x["peer"]))
+    return out
+
+
+def diagnose_nat(peers: list[dict], log_file: Path | None = None, fallback: bool = True) -> dict:
+    if log_file is None and (fallback or CTX.get("log_file") or os.environ.get("ETM_LOG_FILE")):
+        log_file = find_log_file(fallback=fallback)
+    text = tail_text(log_file)
     my_types = re.findall(r"my_nat_type=([^\s]+)", text)
     nat_type = my_types[-1] if my_types else ""
     if not nat_type:
@@ -724,7 +1241,49 @@ def diagnose_nat(peers: list[dict]) -> dict:
                 "rx_bytes": p.get("rx_bytes"),
                 "tx_bytes": p.get("tx_bytes"),
             })
-    return {"nat_type": nat_type or "unknown", "port_mapping": port_mapping, "p2p_hint": p2p_hint, "relay_peers": relay}
+    return {
+        "nat_type": nat_type or "unknown",
+        "port_mapping": port_mapping,
+        "p2p_hint": p2p_hint,
+        "relay_peers": relay,
+        "unhealthy_peers": parse_unhealthy_peers_file(log_file),
+        "log_file": str(log_file) if log_file else None,
+    }
+
+
+def collect_instances() -> list[dict]:
+    out = []
+    for proc in list_easytier_processes():
+        rpc = proc.get("rpc_query") or (normalize_rpc(proc.get("rpc_portal")) if proc.get("rpc_portal") else None)
+        query_rpc = rpc or "127.0.0.1:15888"
+        live = {"connected": False, "ipv4": "", "hostname": ""}
+        err = ""
+        try:
+            connected, node_data, raw = query_node(query_rpc)
+            if connected:
+                ident = node_identity(node_data)
+                live = {"connected": True, **ident}
+            else:
+                err = raw.splitlines()[0] if raw else "not_connected"
+        except EtmError as exc:
+            err = str(exc)
+        disk = read_config_identity(proc.get("config_path"))
+        drift = identity_drift(live, disk) if live["connected"] else []
+        log_file = find_log_file(proc)
+        entry = {
+            "pid": proc["pid"],
+            "rpc_portal": proc.get("rpc_portal") or "default:15888",
+            "rpc_query": query_rpc,
+            "config_path": proc.get("config_path"),
+            "log_file": str(log_file) if log_file else None,
+            "live": live,
+            "config": disk,
+            "config_drift": drift,
+        }
+        if err and not live["connected"]:
+            entry["error"] = err
+        out.append(entry)
+    return out
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -734,31 +1293,63 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except EtmError as exc:
         emit({"error": str(exc)}, args.json, f"error={exc}")
         return exc.code
-    host_map: dict[str, list[dict]] = {}
-    ip_map: dict[str, list[dict]] = {}
-    for p in peers:
-        h = p.get("hostname")
-        ip = p.get("ipv4")
-        if h:
-            host_map.setdefault(h, []).append(p)
-        if ip:
-            ip_map.setdefault(ip, []).append(p)
-    collisions = []
-    for h, items in host_map.items():
-        if len(items) > 1:
-            collisions.append({"kind": "hostname", "value": h, "peers": [{"ipv4": x.get("ipv4"), "hostname": x.get("hostname"), "cost": x.get("cost")} for x in items]})
-    for ip, items in ip_map.items():
-        if len(items) > 1:
-            collisions.append({"kind": "ipv4", "value": ip, "peers": [{"ipv4": x.get("ipv4"), "hostname": x.get("hostname"), "cost": x.get("cost")} for x in items]})
+    instances = collect_instances()
+    selected_proc = select_process()
+    log_file = find_log_file(selected_proc, fallback=False)
+    live_ident = node_identity(node_data) if connected else {"hostname": "", "ipv4": ""}
+    collisions = peer_identity_conflicts(peers, local_hostname=live_ident["hostname"], local_ip=live_ident["ipv4"])
+    local_collisions = [c for c in collisions if c.get("local")]
+    selected_drift = []
+    if connected:
+        disk = read_config_identity(selected_proc.get("config_path")) if selected_proc else {}
+        selected_drift = identity_drift(live_ident, disk)
+    nat = diagnose_nat(peers, log_file, fallback=False)
+    multiple = len(instances) > 1
+    unhealthy = nat.pop("unhealthy_peers", [])
+    actions = []
+    if multiple:
+        actions.append("multiple EasyTier instances running; select one with --rpc-portal or stop managed ones: etm rescue --stop-all")
+    if selected_drift:
+        actions.append("runtime identity differs from config.toml; do not restart blindly; run: etm rescue --apply")
+    if local_collisions:
+        actions.append("duplicate local hostname/ipv4 across distinct peers; start isolated unique identity: etm rescue --apply")
+    if unhealthy:
+        actions.append("unhealthy peers detected; etm rescue --apply filters them automatically")
+    if str(nat.get("p2p_hint", "")).startswith(("hard_symmetric", "no_port_mapping")):
+        actions.append("P2P hole punching limited by NAT/port mapping; use etm rescue --apply for isolated port-forward fallback")
+    if not connected:
+        actions.append("EasyTier is not connected; configure/start node first")
+    healthy = bool(connected and not multiple and not selected_drift and not local_collisions and not unhealthy)
     nics = [name for _, name in socket.if_nameindex() if name.startswith(("tun", "utun", "wg"))]
-    nat = diagnose_nat(peers)
-    payload = {"connected": connected, "collisions": collisions, "virtual_nics": nics, **nat}
+    payload = {
+        "healthy": healthy,
+        "connected": connected,
+        "rpc": effective_rpc() or "default",
+        "pid": selected_proc["pid"] if selected_proc else None,
+        "log_file": str(log_file) if log_file else None,
+        "instances": instances,
+        "multiple_instances": multiple,
+        "collisions": collisions,
+        "local_collisions": local_collisions,
+        "unhealthy_peers": unhealthy,
+        "config_drift": selected_drift,
+        "virtual_nics": nics,
+        **nat,
+        "actions": actions,
+    }
     if args.json:
         emit(payload, True)
     else:
+        print(f"healthy={str(healthy).lower()} connected={str(connected).lower()} instances={len(instances)}")
+        for inst in instances:
+            live = inst.get("live") or {}
+            print(f"instance pid={inst['pid']} rpc={inst['rpc_portal']} live={live.get('hostname','')}/{live.get('ipv4','')} config={inst.get('config_path') or '-'} log={inst.get('log_file') or '-'}")
+            for d in inst.get("config_drift") or []:
+                print(f"config_drift pid={inst['pid']} field={d['field']} config={d['config']} live={d['live']}")
         if collisions:
             for c in collisions:
-                print(f"collision kind={c['kind']} value={c['value']}")
+                label = "collision" if c.get("local") else "remote_collision"
+                print(f"{label} kind={c['kind']} value={c['value']}")
         else:
             print("collisions=none")
         print(f"virtual_nics={','.join(nics) if nics else 'none'}")
@@ -770,34 +1361,471 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 print(f"relay_peer={rp['hostname']}:{rp['ipv4']}:{rp['cost']}:rx={rp['rx_bytes']}:tx={rp['tx_bytes']}")
         else:
             print("relay_peers=none")
-    return 1 if collisions else 0
+        if unhealthy:
+            for u in unhealthy:
+                print(f"unhealthy_peer={u['peer']}:count={u['count']}:last={u['last_error'][:100]}")
+        else:
+            print("unhealthy_peers=none")
+        for action in actions:
+            print(f"action={action}")
+    return 0 if healthy else 1
+
+
+def load_state() -> dict:
+    if not STATE_PATH.is_file():
+        return {"instances": []}
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("instances"), list):
+            return data
+    except Exception:
+        pass
+    return {"instances": []}
+
+
+def save_state(state: dict) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(STATE_PATH.parent, 0o700)
+    except OSError:
+        pass
+    text = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(STATE_PATH)
+
+
+def proc_is_easytier_core(pid: int) -> bool:
+    try:
+        raw = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return False
+    parts = [p.decode("utf-8", "ignore") for p in raw.split(b"\x00") if p]
+    return bool(parts and "easytier-core" in os.path.basename(parts[0]))
+
+
+def stop_pid(pid: int, wait: float = 3.0) -> bool:
+    if not proc_is_easytier_core(pid):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if not (Path("/proc") / str(pid)).exists() or not proc_is_easytier_core(pid):
+            return True
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    time.sleep(0.2)
+    return True
+
+
+def stop_entry(entry: dict) -> dict:
+    pid = int(entry.get("pid") or 0)
+    stopped = stop_pid(pid) if pid else False
+    config_path = entry.get("config_path")
+    removed_config = False
+    if config_path:
+        p = Path(config_path)
+        try:
+            if p.is_file():
+                p.unlink()
+                removed_config = True
+        except OSError:
+            pass
+    removed_log = False
+    log_path = entry.get("log_file")
+    if log_path:
+        try:
+            lp = Path(log_path)
+            if lp.is_file() and lp.parent == RESCUE_LOG_DIR:
+                lp.unlink()
+                removed_log = True
+        except OSError:
+            pass
+    return {"id": entry.get("id"), "pid": pid, "stopped": stopped, "removed_config": removed_config, "removed_log": removed_log}
+
+
+def stop_managed(state: dict, target: str | None = None) -> tuple[list[dict], list[dict]]:
+    results = []
+    remaining = []
+    for entry in state.get("instances", []):
+        match = target is None or str(entry.get("pid")) == str(target) or str(entry.get("id")) == str(target)
+        if match:
+            results.append(stop_entry(entry))
+        else:
+            remaining.append(entry)
+    if not remaining and RESCUE_LOG_DIR.is_dir():
+        for lp in RESCUE_LOG_DIR.glob("*"):
+            try:
+                if lp.is_file() and (lp.name == "easytier.log" or lp.name.startswith("rescue-") or lp.name.startswith("easytier.log.")):
+                    lp.unlink()
+            except OSError:
+                pass
+    return results, remaining
+
+
+def pick_unique_ipv4(subnet: str, used: set[str]) -> tuple[str, int]:
+    try:
+        net = ipaddress.ip_network(subnet, strict=False)
+    except Exception as exc:
+        raise EtmError(f"invalid subnet in archive: {subnet} ({exc})", 2) from exc
+    if net.version != 4:
+        raise EtmError("only IPv4 subnet is supported", 3)
+    if net.prefixlen >= 24:
+        candidates = [str(net.network_address + off) for off in range(net.num_addresses - 2, 0, -1)]
+    else:
+        candidates = [str(net.network_address + off) for off in range(250, 2000)]
+    for ip in candidates:
+        if ip.endswith(".0") or ip.endswith(".255"):
+            continue
+        if ip not in used:
+            return ip, net.prefixlen
+    raise EtmError(f"no free IPv4 address in {subnet}", 3)
+
+
+def build_rescue_config(fields: dict, hostname: str, ipv4: str, prefix: int, peers: list[str], local_port: int, peer_ip: str, port: int) -> str:
+    q = lambda s: json.dumps(str(s), ensure_ascii=False)
+    lines = [
+        f'hostname = {q(hostname)}',
+        f'instance_id = {q(uuid.uuid4())}',
+        f'ipv4 = {q(f"{ipv4}/{prefix}")}',
+        "listeners = []",
+        "",
+        "[network_identity]",
+        f'network_name = {q(fields["network_name"])}',
+        f'network_secret = {q(fields["network_secret"])}',
+        "",
+    ]
+    for uri in peers:
+        lines += ["[[peer]]", f'uri = {q(uri)}', ""]
+    lines += [
+        "[[port_forward]]",
+        f'bind_addr = {q(f"127.0.0.1:{local_port}")}',
+        f'dst_addr = {q(f"{peer_ip}:{port}")}',
+        'proto = "tcp"',
+        "",
+        "[flags]",
+        "no_tun = true",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_rescue(args: argparse.Namespace) -> int:
+    if args.stop_all or args.stop:
+        state = load_state()
+        results, remaining = stop_managed(state, None if args.stop_all else args.stop)
+        save_state({"instances": remaining})
+        payload = {"stopped": results, "remaining": len(remaining)}
+        emit(payload, args.json, f"stopped={len([r for r in results if r.get('stopped')])} remaining={len(remaining)}")
+        return 0
+    try:
+        archive_data, _ = load_archive()
+        if archive_data is None:
+            emit({"error": f"archive missing: {ARCHIVE_PATH}"}, args.json, f"error=archive_missing path={ARCHIVE_PATH}")
+            return 1
+        fields = pick_archive_fields(archive_data)
+        if not fields.get("network_name") or not fields.get("network_secret"):
+            raise EtmError("archive missing network_name/network_secret", 2)
+        if not fields.get("peers"):
+            raise EtmError("archive has no peers", 2)
+        connected, node_data, _ = query_node()
+        peers = get_peers() if connected else []
+        forwards = []
+        if connected:
+            try:
+                forwards = get_forwards()
+            except EtmError:
+                forwards = []
+        target_peer = args.peer
+        target_port = args.port
+        if not target_peer or not target_port:
+            tcp_forward = next((f for f in forwards if f.get("proto") == "tcp" and f.get("dst_ip") and f.get("dst_port")), None)
+            if tcp_forward:
+                target_peer = target_peer or tcp_forward.get("dst_ip")
+                target_port = target_port or int(tcp_forward["dst_port"])
+        if not target_peer or not target_port:
+            raise EtmError("target missing; pass --peer <ip|host> --port <port> or have an existing port-forward", 3)
+        if not is_ipv4(str(target_peer)):
+            target_peer = resolve_peer(str(target_peer), "", [], peers)
+        target_port = int(target_port)
+        if not (1 <= target_port <= 65535):
+            raise EtmError(f"invalid target port: {target_port}", 3)
+        log_file = find_log_file(fallback=True)
+        nat = diagnose_nat(peers, log_file, fallback=True)
+        unhealthy = {u["peer"] for u in nat.get("unhealthy_peers", [])}
+        healthy_peers = [p for p in fields["peers"] if p not in unhealthy]
+        if not healthy_peers:
+            healthy_peers = list(fields["peers"])
+        used_ips = {target_peer}
+        used_hosts = set()
+        local_ip = strip_cidr(str(node_data.get("ipv4_addr") or node_data.get("ipv4") or "")) if connected else ""
+        if local_ip:
+            used_ips.add(local_ip)
+        if connected:
+            lh = node_identity(node_data).get("hostname")
+            if lh:
+                used_hosts.add(lh)
+        for p in peers:
+            ip = strip_cidr(str(p.get("ipv4") or ""))
+            if ip:
+                used_ips.add(ip)
+            if p.get("hostname"):
+                used_hosts.add(str(p["hostname"]))
+        for inst in collect_instances():
+            live = inst.get("live") or {}
+            if live.get("ipv4"):
+                used_ips.add(live["ipv4"])
+            if live.get("hostname"):
+                used_hosts.add(live["hostname"])
+        ipv4, prefix = pick_unique_ipv4(str(fields.get("subnet") or "10.144.144.0/24"), used_ips)
+        base_host = ""
+        if connected:
+            base_host = node_identity(node_data).get("hostname") or ""
+        if not base_host:
+            base_host = socket.gethostname().split(".")[0]
+        suffix = ipv4.rsplit(".", 1)[-1]
+        short_base = re.sub(r"[^A-Za-z0-9_-]", "", base_host)[:16].strip("-_") or "node"
+        hostname = f"etm-{short_base}-{suffix}"
+        if hostname in used_hosts:
+            hostname = f"etm-{short_base}-{suffix}-{int(time.time()) % 1000}"
+        hostname = hostname[:32]
+        if args.local_port:
+            if not (1 <= args.local_port <= 65535):
+                raise EtmError("invalid --local-port", 3)
+            local_port = args.local_port
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.bind(("127.0.0.1", local_port))
+            except OSError as exc:
+                raise EtmError(f"local port {local_port} unavailable: {exc}", 3) from exc
+        else:
+            local_port = find_free_port(25600, 25699)
+        used_rpc_ports = {rpc_port(p.get("rpc_portal")) or 15888 for p in list_easytier_processes()}
+        if args.new_rpc:
+            new_rpc = normalize_rpc(args.new_rpc)
+            rp = rpc_port(new_rpc)
+            if rp is None or rp in used_rpc_ports:
+                raise EtmError(f"new rpc portal unavailable: {args.new_rpc}", 3)
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.bind(("127.0.0.1", rp))
+            except OSError as exc:
+                raise EtmError(f"new rpc portal unavailable: {new_rpc} ({exc})", 3) from exc
+        else:
+            rp = find_free_port(15889, 15989)
+            new_rpc = f"127.0.0.1:{rp}"
+        plan = {
+            "status": "plan",
+            "peer": target_peer,
+            "port": target_port,
+            "local_bind": f"127.0.0.1:{local_port}",
+            "new_rpc": new_rpc,
+            "hostname": hostname,
+            "ipv4": f"{ipv4}/{prefix}",
+            "peers": healthy_peers,
+            "excluded_peers": sorted(unhealthy),
+            "p2p_hint": nat.get("p2p_hint"),
+        }
+        if not args.apply:
+            if args.json:
+                emit(plan, True)
+            else:
+                print(f"rescue=plan peer={target_peer} port={target_port} local_bind={plan['local_bind']} new_rpc={new_rpc} hostname={hostname} ipv4={plan['ipv4']} peers={len(healthy_peers)} excluded={len(unhealthy)}")
+            return 0
+        core = find_easytier_core()
+        state = load_state()
+        old_results, _ = stop_managed(state, None)
+        save_state({"instances": []})
+        RESCUE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        RESCUE_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(RESCUE_LOG_DIR, 0o700)
+            os.chmod(RESCUE_CONFIG_DIR, 0o700)
+        except OSError:
+            pass
+        rescue_id = f"rescue-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+        log_path = RESCUE_LOG_DIR / f"{rescue_id}.log"
+        config_path = RESCUE_CONFIG_DIR / f"{rescue_id}.toml"
+        config_text = build_rescue_config(fields, hostname, ipv4, prefix, healthy_peers, local_port, target_peer, target_port)
+        config_path.write_text(config_text, encoding="utf-8")
+        os.chmod(config_path, 0o600)
+        cmd = [
+            core, "-c", str(config_path),
+            "--no-listener",
+            "--rpc-portal", new_rpc,
+            "--file-log-dir", str(RESCUE_LOG_DIR),
+            "--file-log-level", "info",
+            "--console-log-level", "info",
+        ]
+        log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.chmod(log_path, 0o600)
+        log_fh = os.fdopen(log_fd, "ab")
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
+        entry = {
+            "id": rescue_id,
+            "pid": proc.pid,
+            "rpc_portal": new_rpc,
+            "config_path": str(config_path),
+            "log_file": str(log_path),
+            "local_bind": f"127.0.0.1:{local_port}",
+            "peer": target_peer,
+            "port": target_port,
+            "hostname": hostname,
+            "ipv4": f"{ipv4}/{prefix}",
+            "peers": healthy_peers,
+            "excluded_peers": sorted(unhealthy),
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        state = load_state()
+        state["instances"].append(entry)
+        save_state(state)
+        ok = False
+        deadline = time.time() + max(1.0, args.timeout)
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                connected2, node2, _ = query_node(new_rpc)
+                if connected2 and strip_cidr(str(node2.get("ipv4_addr") or node2.get("ipv4") or "")) == ipv4:
+                    ok = True
+                    break
+            except EtmError:
+                pass
+            time.sleep(0.25)
+        if not ok:
+            stop_pid(proc.pid)
+            try:
+                config_path.unlink()
+            except OSError:
+                pass
+            try:
+                log_fh.close()
+            except OSError:
+                pass
+            state = load_state()
+            state["instances"] = [e for e in state.get("instances", []) if e.get("pid") != proc.pid]
+            save_state(state)
+            payload = {
+                "rescue": "failed",
+                "reason": "core_not_connected",
+                "pid": proc.pid,
+                "new_rpc": new_rpc,
+                "ipv4": f"{ipv4}/{prefix}",
+                "log_file": str(log_path),
+                "stopped_previous": old_results,
+            }
+            emit(payload, args.json, f"rescue=failed reason=core_not_connected pid={proc.pid} log={log_path}")
+            return 2
+        time.sleep(0.5)
+        for lp in RESCUE_LOG_DIR.glob("*"):
+            try:
+                if lp.is_file():
+                    os.chmod(lp, 0o600)
+            except OSError:
+                pass
+        fwd_probe = probe_existing_forward(
+            {"bind_ip": "127.0.0.1", "bind_port": local_port, "dst_port": target_port, "ipv4": {}},
+            target_peer, log_path, args.probe_timeout,
+        )
+        fwd_state = fwd_probe.get("state")
+        if fwd_state == "handshake_connected":
+            tunnel = "connected"
+            reason = None
+            rc = 0
+        elif fwd_state in ("open", "data"):
+            tunnel = "unverified"
+            reason = "no_handshake"
+            rc = 0
+        else:
+            tunnel = "unverified"
+            reason = fwd_state or "no_handshake"
+            rc = 2
+        payload = {
+            "rescue": "started",
+            "tunnel": tunnel,
+            "reason": reason,
+            "port_forward": "reachable" if fwd_state in ("handshake_connected", "open", "data") else "unreachable",
+            "peer": target_peer,
+            "port": target_port,
+            "local_bind": f"127.0.0.1:{local_port}",
+            "new_rpc": new_rpc,
+            "pid": proc.pid,
+            "hostname": hostname,
+            "ipv4": f"{ipv4}/{prefix}",
+            "log_file": str(log_path),
+            "evidence": fwd_probe.get("evidence"),
+            "forward_probe": fwd_probe,
+            "excluded_peers": sorted(unhealthy),
+            "stopped_previous": old_results,
+        }
+        text = f"rescue=started tunnel={tunnel} port_forward={payload['port_forward']} local_bind={payload['local_bind']} rpc={new_rpc} pid={proc.pid}"
+        if reason:
+            text += f" reason={reason}"
+        emit(payload, args.json, text)
+        return rc
+    except EtmError as exc:
+        emit({"rescue": "error", "error": str(exc)}, args.json, f"rescue=error detail={exc}")
+        return exc.code
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+
+
+def add_common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--rpc-portal", help="select EasyTier instance RPC portal (host:port or port)")
+    parser.add_argument("--log-file", help="override EasyTier log file for this instance")
+    parser.add_argument("--json", action="store_true")
+
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="etm", description="Thin read-mostly CLI for the easytier-mesh skill")
+    parser = argparse.ArgumentParser(prog="etm", description="Thin CLI for the easytier-mesh skill")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("status", help="show EasyTier connection status")
-    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("status", help="show EasyTier connection status and health warnings")
+    add_common(p)
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("verify", help="verify tunnel via port-forward data-plane connected handshake")
+    add_common(p)
     p.add_argument("--peer", help="peer hostname or IPv4")
     p.add_argument("--port", action="append", nargs="+", type=int, help="candidate destination port(s); repeatable")
     p.add_argument("--timeout", type=float, default=3.0, help="per-port wait seconds (default: 3)")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-forward-probe", action="store_true", help="skip probing existing configured port-forwards")
     p.set_defaults(func=cmd_verify)
 
     p = sub.add_parser("archive", help="read local easytier-mesh archive")
-    p.add_argument("--json", action="store_true")
+    add_common(p)
     p.set_defaults(func=cmd_archive)
 
     p = sub.add_parser("diff", help="compare archive with live EasyTier node config")
-    p.add_argument("--json", action="store_true")
+    add_common(p)
     p.set_defaults(func=cmd_diff)
 
-    p = sub.add_parser("doctor", help="local self-check: collisions and virtual NICs")
-    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("doctor", help="local self-check: instances, drift, collisions, peers, NAT")
+    add_common(p)
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("rescue", help="isolated temporary instance with unique identity and port-forward fallback")
+    add_common(p)
+    p.add_argument("--apply", action="store_true", help="actually start the rescued instance")
+    p.add_argument("--peer", help="target peer hostname or IPv4")
+    p.add_argument("--port", type=int, help="target destination TCP port")
+    p.add_argument("--local-port", type=int, help="local bind port (default: auto free 25600-25699)")
+    p.add_argument("--new-rpc", help="RPC portal for the rescued instance (default: auto free 15889-15989)")
+    p.add_argument("--timeout", type=float, default=12.0, help="seconds to wait for rescued core startup (default: 12)")
+    p.add_argument("--probe-timeout", type=float, default=4.0, help="seconds to wait for forward probe (default: 4)")
+    p.add_argument("--stop-all", action="store_true", help="stop all managed rescued instances")
+    p.add_argument("--stop", help="stop one managed rescued instance by id or pid")
+    p.set_defaults(func=cmd_rescue)
 
     return parser
 
@@ -805,6 +1833,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    rpc = getattr(args, "rpc_portal", None) or os.environ.get("ETM_RPC_PORTAL") or os.environ.get("ETM_EASYTIER_RPC_PORTAL")
+    if rpc and rpc.isdigit():
+        rpc = f"127.0.0.1:{rpc}"
+    CTX["rpc"] = normalize_rpc(rpc)
+    log_file = getattr(args, "log_file", None) or os.environ.get("ETM_LOG_FILE")
+    CTX["log_file"] = log_file
     try:
         return int(args.func(args))
     except EtmError as exc:
