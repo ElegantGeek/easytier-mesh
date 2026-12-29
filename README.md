@@ -36,5 +36,5 @@ egs-lint 0.4.4（spec EGS 4.1.3）PASS；python3 -m py_compile 通过；真实 E
 放入 .user_skills/easytier-mesh/SKILL.md 并把 cli/etm 装到 PATH（如 ~/.local/bin/etm）后，对 Agent 说「用 EasyTier 给我连上设备」或「配置 EasyTier」；触发词：EasyTier、异地组网、虚拟局域网、组网、连接我的设备、配置 EasyTier、给我配置文件。CLI 可直接用：etm status [--rpc-portal <host:port>] [--json]；etm verify [--rpc-portal <host:port>] [--peer <host|ipv4>] [--port <n> ...] [--timeout <s>] [--json]；etm archive [--json]；etm diff [--rpc-portal <host:port>] [--json]；etm doctor [--rpc-portal <host:port>] [--json]；etm rescue [--apply|--stop-all|--stop <id|pid>] [--peer <host|ipv4>] [--port <n>] [--local-port <n>] [--new-rpc <host:port>] [--json]。首次连接会先征得同意再创建配置，并把通用配置文件保存到 ~/.easytier-mesh/easytier-mesh.toml，下次直接复用。
 
 ## 版本与发布
-- 当前版本：4.4.1
+- 当前版本：4.4.2
 - 产物 / 下载：GitHub Releases：https://github.com/ElegantGeek/easytier-mesh/releases

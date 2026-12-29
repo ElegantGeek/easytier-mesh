@@ -1,8 +1,8 @@
 ---
 name: easytier-mesh
-description: "V4.4.1 · EasyTier 异地组网：只负责用 EasyTier 建立 / 恢复连接并验证隧道，给出三档结论 `V`（通 / 降级 / 不通，只有「通」才算通）；用 `etm` CLI 完成状态检查、多实例/身份漂移诊断、隧道验活与独立临时实例 `rescue` 兜底；影响连通的全局项（网名/密钥/peers/端口/网段）首次 AI 定值（命名类问用户、其余自由发挥，创建或改写配置前先征得同意），落盘本 skill 专属目录 `~/.easytier-mesh/easytier-mesh.toml`，下次直接复用；按需生成用户设备配置；P2P 打洞失败时自动走端口转发救援，不把未验证说成通。仅当用 EasyTier 组网时用；不用于其他 VPN 或普通网络排障。触发词：EasyTier、异地组网、虚拟局域网、组网、连接我的设备、配置 EasyTier、给我配置文件。"
+description: "V4.4.2 · EasyTier 异地组网：只负责用 EasyTier 建立 / 恢复连接并验证隧道，给出三档结论 `V`（通 / 降级 / 不通，只有「通」才算通）；用 `etm` CLI 完成状态检查、多实例/身份漂移诊断、隧道验活与独立临时实例 `rescue` 兜底；影响连通的全局项（网名/密钥/peers/端口/网段）首次 AI 定值（命名类问用户、其余自由发挥，创建或改写配置前先征得同意），落盘本 skill 专属目录 `~/.easytier-mesh/easytier-mesh.toml`，下次直接复用；按需生成用户设备配置；P2P 打洞失败时自动走端口转发救援，不把未验证说成通。仅当用 EasyTier 组网时用；不用于其他 VPN 或普通网络排障。触发词：EasyTier、异地组网、虚拟局域网、组网、连接我的设备、配置 EasyTier、给我配置文件。"
 metadata:
-  version: "4.4.1"
+  version: "4.4.2"
   category: "workflow"
   tags: "easytier, mesh, vpn"
   owner: "ElegantGeek"
@@ -56,13 +56,15 @@ subnet = "<虚拟网段>"
    - exit 3 且 `reason=multiple_instances`：按 `instances` 选 `--rpc-portal` 重跑 `etm verify`（回本步分支），或走救援分支 → 第 7 步；其他 exit 3：环境 / 日志不可用，报出 → 第 7 步。
    peer / route 可见、`relay(n)`、rx/tx `0 B` 都不代表通；不要在原实例反复重启；拿到 `P` 后不许再叫用户查 VPN / 重连。出口：`etm verify` / `rescue` 已给结果 → 第 7 步。
 7. **结论 `V`**：调 `etm doctor`，按 `V` 定义对照 `verify` / `rescue` 与 doctor 的结果（`relay_peers`、`config_drift`、`unhealthy_peers`、`multiple_instances`、`local_collisions`）定 `V`，报 `V` + 依据 + 可用端点（有 `local_bind` 就带上）；`降级` / `不通` 列具体降级项；`unhealthy_peers` 非空 → 问用户同意后从 `A.peers` 剔除（G 变更，改后重发用户配置）。出口：`V` 已报 → 第 8 步。
-8. **清理**：用完临时救援实例 `etm rescue --stop-all`（自动停受管进程并删临时配置）；`etm doctor` 仍列出的非受管实例由用户决定是否停。出口：受管临时实例已清理或保留已说明 → 结束。
+8. **收尾**：`V=通` 且给了 `local_bind` → 受管 rescue 实例先留着用（报里说明「已保留，用完 `etm rescue --stop-all` 清」），由调用方（eglink）整链结束后清；其余情况现在 `etm rescue --stop-all`（自动停受管进程并删临时配置）。`etm doctor` 仍列出的非受管实例由用户决定是否停。出口：已清 或 已说明保留 → 结束。
 
 ## 实测要点
 
-- `etm doctor` 会列出全部 `easytier-core` 实例、RPC、日志文件、live/config 身份漂移与坏 peer；多实例时用 `--rpc-portal` 精确选择，`etm` 只读所选实例的日志。
+- `etm doctor` 会列出全部 `easytier-core` 实例、RPC、日志文件、live/config 身份漂移与坏 peer；多实例时用 `--rpc-portal` 精确选择，`etm` 只读所选实例的日志；`instances[].config_path` 在 `~/.easytier-mesh/instances/` 下的是 `etm rescue` 的受管实例（不算多实例）。
 - `etm verify` 自动尝试临时转发；`-c` 启动的实例报 `configuration file is read-only` 时自动改探已有转发并触发 `P`，不要求先重启。
 - `etm rescue --apply` 写临时隔离配置（600）到 `~/.easytier-mesh/instances/`、日志到 `~/.easytier-mesh/logs/`、登记 `~/.easytier-mesh/instances.json`；不改 `A`；需要清理时 `etm rescue --stop-all`。
+- `local_collisions` 的对方若是远端同名同 IP 的 peer（陈旧节点 / 克隆配置）：本机删不掉它，换本机唯一 hostname / ipv4 重启或走 `etm rescue`。
+- 配置里积压的旧 `[[port_forward]]` 会被 `etm verify` 逐个探测（慢）→ 清掉失效转发。
 
 ## 红线
 
