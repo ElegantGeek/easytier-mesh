@@ -1,8 +1,8 @@
 ---
 name: easytier-mesh
-description: "V4.4.0 · EasyTier 异地组网：只负责用 EasyTier 建立 / 恢复连接并验证隧道，给出三档结论 `V`（通 / 降级 / 不通，只有「通」才算通）；用 `etm` CLI 完成状态检查、多实例/身份漂移诊断、隧道验活与独立临时实例 `rescue` 兜底；影响连通的全局项（网名/密钥/peers/端口/网段）首次 AI 定值（命名类问用户、其余自由发挥，创建或改写配置前先征得同意），落盘本 skill 专属目录 `~/.easytier-mesh/easytier-mesh.toml`，下次直接复用；按需生成用户设备配置；P2P 打洞失败时自动走端口转发救援，不把未验证说成通。仅当用 EasyTier 组网时用；不用于其他 VPN 或普通网络排障。触发词：EasyTier、异地组网、虚拟局域网、组网、连接我的设备、配置 EasyTier、给我配置文件。"
+description: "V4.4.1 · EasyTier 异地组网：只负责用 EasyTier 建立 / 恢复连接并验证隧道，给出三档结论 `V`（通 / 降级 / 不通，只有「通」才算通）；用 `etm` CLI 完成状态检查、多实例/身份漂移诊断、隧道验活与独立临时实例 `rescue` 兜底；影响连通的全局项（网名/密钥/peers/端口/网段）首次 AI 定值（命名类问用户、其余自由发挥，创建或改写配置前先征得同意），落盘本 skill 专属目录 `~/.easytier-mesh/easytier-mesh.toml`，下次直接复用；按需生成用户设备配置；P2P 打洞失败时自动走端口转发救援，不把未验证说成通。仅当用 EasyTier 组网时用；不用于其他 VPN 或普通网络排障。触发词：EasyTier、异地组网、虚拟局域网、组网、连接我的设备、配置 EasyTier、给我配置文件。"
 metadata:
-  version: "4.4.0"
+  version: "4.4.1"
   category: "workflow"
   tags: "easytier, mesh, vpn"
   owner: "ElegantGeek"
@@ -23,7 +23,7 @@ metadata:
 `A` = `~/.easytier-mesh/easytier-mesh.toml`（本 skill 专属存档，目录 700 / 文件 600；旧 `~/easytier/easytier-mesh.toml` 有则迁入）。
 `G` = 影响连通的全局项：`network_name`、`network_secret`、`peers`、`port`、`subnet`。
 `P` = 日志出现 `port-forward data-plane connected`（对端 TCP 栈握手）。
-`V` = 最终结论，三档：`通` = 拿到 `P` 且 `etm doctor` exit 0 且目标 peer 不在 `relay_peers`；`降级` = 拿到 `P` 但有 `config_drift` / `multiple_instances` / `local_collisions` / `unhealthy_peers` 任一，或目标 peer 在 `relay_peers`（慢速中继）；`不通` = 没拿到 `P`（含只有 `port_forward=reachable`）。目标 peer = `etm verify` / `etm rescue` 返回的 `peer`。
+`V` = 最终结论，三档：`通` = 拿到 `P` 且 `etm doctor` 无 `config_drift` / `local_collisions` / `unhealthy_peers`、无受管实例以外的多实例，且目标 peer 不在 `relay_peers`；`降级` = 拿到 `P` 但有上述任一（`etm rescue` 自己的受管实例不算多实例），或目标 peer 在 `relay_peers`（慢速中继）；`不通` = 没拿到 `P`（含只有 `port_forward=reachable`）。目标 peer = `etm verify` / `etm rescue` 返回的 `peer`。
 
 存档三份：`A`（本地主档）、发用户一份、用户给的云端地址（有就存一份）。`A` 只存 `G`，首次定值后照 `A` 走、不再变：
 
@@ -52,7 +52,7 @@ subnet = "<虚拟网段>"
 6. **验隧道与兜底**：调 `etm verify`（自动选实例、自动试候选端口与已有转发并做转发探活；多实例用 `etm doctor` 看实例后传 `--rpc-portal`，可带 `--peer` / `--port` / `--timeout`）。
    - exit 0：拿到 `P` → 第 7 步。
    - exit 2 且 `port_forward=reachable`：端口转发实测可达（**非 P2P 握手**，不得说「隧道通」），给用户可用本地转发 → 第 7 步。
-   - exit 2 且 `port_forward=unreachable|none` 或 `no_handshake`：`etm doctor` 查 `config_drift` / `multiple_instances` / `local_collisions` / `unhealthy_peers` / `p2p_hint`；命中任一或原实例持续无握手 → `etm rescue --apply --peer <目标> --port <端口>`（目标可从已有转发推断；自动停旧受管救援实例、过滤坏 peer、选唯一 hostname/IP/独立 RPC 与本地转发）→ 用返回的 `local_bind` 连接，并用 `--rpc-portal <new_rpc>` 复验 → 第 7 步；rescue 仍 exit 2 → 第 7 步。
+   - exit 2 且 `port_forward=unreachable|none`：`etm doctor` 查 `config_drift` / `multiple_instances` / `local_collisions` / `unhealthy_peers` / `p2p_hint`；命中任一或原实例持续无握手 → `etm rescue --apply --peer <目标> --port <端口>`（目标可从已有转发推断；自动停旧受管救援实例、过滤坏 peer、选唯一 hostname/IP/独立 RPC 与本地转发）→ 用返回的 `local_bind` 连接，并用 `--rpc-portal <new_rpc>` 复验 → 第 7 步；rescue 仍 exit 2 → 第 7 步。
    - exit 3 且 `reason=multiple_instances`：按 `instances` 选 `--rpc-portal` 重跑 `etm verify`（回本步分支），或走救援分支 → 第 7 步；其他 exit 3：环境 / 日志不可用，报出 → 第 7 步。
    peer / route 可见、`relay(n)`、rx/tx `0 B` 都不代表通；不要在原实例反复重启；拿到 `P` 后不许再叫用户查 VPN / 重连。出口：`etm verify` / `rescue` 已给结果 → 第 7 步。
 7. **结论 `V`**：调 `etm doctor`，按 `V` 定义对照 `verify` / `rescue` 与 doctor 的结果（`relay_peers`、`config_drift`、`unhealthy_peers`、`multiple_instances`、`local_collisions`）定 `V`，报 `V` + 依据 + 可用端点（有 `local_bind` 就带上）；`降级` / `不通` 列具体降级项；`unhealthy_peers` 非空 → 问用户同意后从 `A.peers` 剔除（G 变更，改后重发用户配置）。出口：`V` 已报 → 第 8 步。
